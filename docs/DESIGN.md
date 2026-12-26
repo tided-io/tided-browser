@@ -1,0 +1,428 @@
+# `tided-browser` design
+
+`tided-browser` holds the browser driver of the TIDED program: one program,
+`tided-driver-browser`, that reads one web page with a browser engine and answers with the text,
+the structure and the data of that page. It is for people who run
+[TIDED](https://github.com/tided-io/tided) and need pages a plain HTTP request does not answer,
+and for people who review how TIDED reaches the web.
+
+Design state: version 0.3, 2026-12-26, after the independent review recorded in §3. Sections 4
+and 5 describe the code at M0 and are checked by the gates in §9. Every measurement was taken on the machine named in §9. Statements about
+engines other than Chrome are proposals until the bench of M1 has run, and are marked as such.
+Claims are labelled verified (with the command), reported (with the source) or inferred (with the
+basis).
+
+## 1. Context
+
+TIDED keeps web sources current and serves bounded reads of them to agents. Its keeper fetches
+over HTTP. When a page needs an engine, the keeper starts a fetch driver: a separate program
+that takes one JSON request on standard input and gives one JSON answer on standard output
+([pluggable-drivers.md](https://github.com/tided-io/tided/blob/main/docs/design/pluggable-drivers.md)).
+The keeper types what it gets back, and a page whose HTML is an empty shell for a script comes
+out as `incomplete` with the reason `thin_spa_shell` and a browser driver as the next step
+([typed-fetch-results.md](https://github.com/tided-io/tided/blob/main/docs/design/typed-fetch-results.md)).
+
+Two browser drivers exist in [`tided-plugins`](https://github.com/tided-io/tided-plugins):
+`tided-driver-cdp` and `tided-driver-playwright`. They return what a person's browser shows, as
+page text or a screenshot. An agent reading a page wants three other things from the same engine:
+
+- the text, bounded, with headings, lists and tables kept and navigation chrome left out;
+- the structure a person would act on, small enough to read whole;
+- the data the page loaded. A page built by script usually fetches JSON and draws it; the JSON is
+  the fact and the drawn page is a copy of it.
+
+A browser is also the widest door in the system. A page chooses what the engine requests, and an
+engine left to itself will reach a router's admin page or a cloud metadata address as readily as
+a public site. The existing drivers lean on a list of blocked destinations inside the engine.
+
+Smaller engines aimed at automated reading are appearing
+([Servo](https://servo.org/), [Lightpanda](https://lightpanda.io/); reported from the project
+pages, December 2026). M0 measures none of them.
+
+Target outcome: one driver that owns what is returned and what is reached, with the engine
+behind it chosen by measurement and replaceable without changing what TIDED stores.
+
+Boundaries. This repository writes no engine. The driver reads one address per run, follows no
+links, fills no forms, keeps no session between runs, and adds no way around a refusal: it
+changes no fingerprint, solves no challenge and retries nothing.
+
+## 2. Core constraint
+
+**The browser reaches the network only through the driver, and the answer is the driver's own.**
+
+Consequences:
+
+- Every connection the browser makes goes through a proxy the driver runs for that one fetch.
+  The proxy connects to a host only when the driver approved it, and to an address only when the
+  address guard allows it (§5.2, §5.3). The browser has no other route: no direct connections,
+  no name lookups of its own, no debugging port.
+- Everything a caller depends on (the files, the status, the refusals) is produced by the driver
+  from the Chrome DevTools Protocol (CDP), the one interface the candidate engines share. The
+  domains used are `Target`, `Page`, `Network`, `Fetch`, `Runtime` and `Browser`, with
+  `Accessibility` as an extra whose absence removes one file from a package.
+- The driver is a guest of the keeper's rules. The keeper has already read `robots.txt` for the
+  address and paced the origin before it starts any driver
+  ([DR-011](https://github.com/tided-io/tided/blob/main/docs/decisions/DR-011-keeper-driver-gate-and-robots-opt-out.md)).
+  The driver loads that one document and reports the HTTP status the engine was given. A 403 is
+  a 403 in the answer.
+- One fetch is one browser, one throwaway profile and one answer. Nothing a page stored is there
+  for the next page.
+
+## 3. Review findings and revisions
+
+Findings from building M0 against Chrome 159 (verified on the machine in §9, 2026-12-26; each
+names the check that shows it). They are the reason the design differs from its first draft.
+
+| # | Assumption | What was measured | Revision |
+|---|---|---|---|
+| F1 | Start-up flags keep the browser from making connections of its own. | For a page of one request the proxy was asked for 12 connections, 11 of them the browser's own: `www.google.com:443` (8), `accounts.google.com:443`, `clients2.google.com:80`, `www.gstatic.com:443`. Flags in force included `--disable-background-networking`, `--disable-component-update` and `--disable-sync`. (Run trace of 3 fetches of `/static.html`.) | The proxy connects only to approved hosts: the requested host, and the host of each page request the driver let through. The 11 are refused as `unrequested`. |
+| F2 | A browser that exits when its debugging pipe closes is all the clean-up a killed driver needs. | Chrome 159 does exit: within 0.2 s of the pipe closing, and all 10 of its processes were gone 0.25 s after `kill -9` of the process holding the pipe (3 runs each). The profile directory was still on disk every time. The first build of the driver also left 7 browser processes after a `kill -9`; the cause was not isolated. (A harness holding the two pipes; gate, first run.) | A supervisor process owns the browser's life (§5.4): it ends the browser's process group and removes the profile, and rests on nothing the engine does by itself. The gate's clean-up cases pass: a signal, a kill, a group kill, and a driver gone before the supervisor's first line. |
+| F3 | Only the page's own requests can be held. | Requests of a dedicated worker pause at the page session's `Fetch` domain like the page's own. A service worker's script fetch, a WebSocket handshake and a `preconnect` hint do not pause there. (Gate cases "a worker's requests are held like the page's own" and "a host no held request named is never reached".) | Held requests approve their host. Traffic that is never held reaches approved hosts only; to any other host it is refused at the proxy. |
+| F4 | Approving a WebSocket's host when the browser reports the socket would cover that case. | The browser starts to connect before the event is read, so the first attempt races the approval. (Observed while writing the gate.) | Removed. A host is approved by a held request and by nothing else, so the outcome is the same on every run. |
+| F5 | The status of a page is the status of its first response. | A page that moves the frame by script to a missing address ends on a 404 document. (Gate case "a page that sends the frame elsewhere is read where it ends".) | The status reported is that of the document committed in the top frame when the page settles. |
+| F6 | A redirect is one request. | Each hop of a redirect pauses at `Fetch` again with its new address. (Gate case "a redirect to a private or local address is refused".) | Each hop is judged like a first request, so a public page cannot send the engine to a private address. |
+| F7 | The engine reports a document's type as the server sent it. | An RSS document served as `application/xml` is reported as `application/rss+xml`. (Gate case "a document that is not HTML is read as the server sent it".) | The answer carries the engine's type for a document that is not HTML; callers match on the family. |
+| F8 | A request that is held is the first the network hears of an address. | When a page sends the frame to another address, the engine asks the proxy for a connection to it before the request is held. (Gate case "a page that sends the frame to an address that does not load is a failure, never content": the proxy's record for `10.255.255.1` is `unrequested`.) | Nothing changed: the proxy refuses a host no held request approved, which is the rule of F3. |
+| F9 | The engine lays out any tree a script builds. | Through the driver a tree of 1,500 nested elements is read and one of 1,800 crashes the page. Chrome alone, with no reader, does not finish a tree of 2,000. (A loopback page that nests `div` elements.) | The reader walks 1,000 levels and says the text was cut (§5.5). A page the engine cannot lay out is `render_failed`. |
+
+Timing (verified, 7 runs per page, release build, loopback site): one fetch takes 0.96 s at the
+median for a static page and for a page built by script, 0.5 s of which is the quiet period.
+
+What the guard rests on in the engine (reported from Chromium's documentation, read 2026-12-26):
+
+- With a SOCKS5 proxy the engine hands the name to the proxy: "name resolution is always done
+  proxy side" ([proxy.md](https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md)).
+  That is what lets the driver's proxy vet every address.
+- Loopback and link-local addresses bypass a proxy by default, and the bypass rule `<-loopback>`
+  "subtracts the implicit proxy bypass rules" (same page). The driver sets it.
+- A single configured proxy has no direct fallback: when it is unreachable "all requests would
+  fail with `ERR_PROXY_CONNECTION_FAILED`" (same page).
+- `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE <proxy>"` is "a catch-all to prevent Chrome
+  from sending any DNS requests over the network"
+  ([SOCKS proxy notes](https://www.chromium.org/developers/design-documents/network-stack/socks-proxy/)).
+- `--remote-debugging-pipe` "enables remote debug over stdio pipes [in=3, out=4]"
+  ([content_switches.cc](https://chromium.googlesource.com/chromium/src/+/HEAD/content/public/common/content_switches.cc)).
+
+Findings of the independent review (2026-12-26, before the first publication). The reviewer had
+not written the code and was given none of the author's conclusions.
+[design/m0-review.md](design/m0-review.md) has the reproduction and the check for each.
+
+| # | Severity | What the first build did | Revision |
+|---|---|---|---|
+| R1 | Blocker | Answered the engine's own error page as the page, with status 200, when a page sent its frame to an address that did not load. | The status comes only from a server's answer for the document the frame shows; a document without one is a failure (§5.5). |
+| R2 | Major | Wrote the indented form of a JSON document after applying the byte limit: 60,003 bytes became 150,008 under a limit of 65,536. | The indented form is held to the limit and given up when it passes it (§5.6). |
+| R3 | Major | Returned no text for a page that is one block longer than the limit. | The part that fits is kept. |
+| R4 | Major | Read table cells and preformatted text with the engine's layout text, past the reader's own rules. | Both go through the reader's walk; a row that lays the page out is read as the blocks it holds (§5.5). |
+| R5 | Major | Copied a node's name once per child while building the outline: about 1 GiB for a 1 MiB name over 1,000 children. | The name is shared. |
+| R6 | Major | Left the profile behind when the driver was gone before the supervisor's first line was read. | A failed write is read as the driver being gone (§5.4). |
+| R7 | Minor | Let through ten IPv6 forms outside public space. | An IPv6 address passes only inside `2000::/3` (§5.2). |
+| R8 | Minor | Could end without an answer when standard error was closed. | The trace is written so that it cannot fail the run. |
+
+The review also corrected F2, which in version 0.2 said the engine does not exit when its pipe
+closes.
+
+## 4. Architecture
+
+```
+            one JSON request                                   one JSON answer
+keeper ───────────────────────▶ tided-driver-browser ───────────────────────▶ keeper
+                                  │
+                                  ├─ guard       which addresses may be reached
+                                  ├─ proxy       SOCKS5 on loopback: approved hosts, allowed addresses
+                                  ├─ supervisor  the same binary; ends the browser when the driver is gone
+                                  │     └─ browser   headless, own profile, own process group
+                                  │           ▲ CDP on two pipes      │ every connection
+                                  ├─ session ─┘                       ▼
+                                  │    holds each request, judges it, approves its host ──▶ proxy ──▶ site
+                                  └─ shape       the files, within the byte limit
+```
+
+One fetch, in order:
+
+1. The driver reads the request and refuses what it does not offer (§5.1).
+2. The guard checks the requested address. A private address ends here, before a browser starts.
+3. The proxy starts on a loopback port and the requested host is approved.
+4. The supervisor starts the browser with a new profile, the proxy as its only route, and CDP on
+   two pipes.
+5. The session holds every request of the page. Each is let through (its host is approved
+   first), skipped (images, media, fonts) or refused (anything the guard refuses).
+6. The session waits for the load event and for the network to be quiet. It checks that a
+   server answered for the document the frame shows, then reads the page in an isolated world.
+7. The driver closes the browser and checks the proxy's record: a page counts as read only when
+   the proxy connected to the requested host for it.
+8. Shape builds the files within the byte limit, and the driver writes the answer.
+9. A one-line trace of the run goes to standard error.
+
+| Responsibility | Component |
+|---|---|
+| Request and answer types | `src/contract.rs` |
+| Address policy | `src/guard.rs` |
+| The only route out of the browser | `src/proxy.rs` |
+| Finding, starting and ending the browser | `src/browser.rs` |
+| CDP messages | `src/cdp.rs` |
+| One navigation: hold, judge, settle, read | `src/session.rs`, `src/extract.js` |
+| Files and byte limits | `src/shape.rs` |
+| Validation, typed failures, deadline, signals, the one answer | `src/main.rs` |
+
+## 5. Subsystem designs
+
+### 5.1 The contract
+
+The request and the answer are the keeper's `fetch-worker` contract; the reference for this
+driver's use of it is [docs/user/contract.md](user/contract.md).
+
+Read from the request: `source`, `shape` (`page`, `raw`, `json`), `max_bytes` (8 MiB when
+absent), `render_wait_ms` (the longest wait for quiet after load: 3 s when absent, at most 60 s),
+`wait_selector` (or `TIDED_WAIT_SELECTOR`), `capture` (`snapshot`, `package`), `keep_raw`,
+`browser_path`, `driver`. Fields that have no meaning for one rendered page are passed over.
+
+Refused with `failed_config` / `invalid_request`, because passing them over would change what
+the caller gets: any other shape, the `screenshot` capture, any tool, any parser, a reader, a
+precheck, request headers of the caller's, a redirect host list, a negative wait.
+
+The answer is success (files, `final_url`, `content_type`, `raw_bytes`, `status`) or one failure:
+
+| What happened | `outcome` | `reason` |
+|---|---|---|
+| The site answered 400 to 599 | left to the keeper, which classes `status` | |
+| The request is one the driver does not offer | `failed_config` | `invalid_request` |
+| The requested address is private or local | `failed_config` | `blocked_host` |
+| No browser on the machine | `failed_config` | `no_browser` |
+| The page is larger than `max_bytes` in a shape that cannot be cut | `failed_config` | `too_large` |
+| The page sent the frame to an address that is not read | `failed_permanent` | `redirect_refused` |
+| The address serves something that is not text | `failed_permanent` | `content_type_mismatch` |
+| The certificate or the TLS handshake failed | `failed_permanent` | `tls_failure` |
+| The name has no address | `failed_retryable` | `dns_failure` |
+| Nothing answered at the address | `failed_retryable` | `connection_failed` |
+| The time for the fetch ran out | `failed_retryable` | `timeout` |
+| The browser failed or the page could not be read | `failed_retryable` | `render_failed` |
+
+A failure carries no files. The engine's error identifiers (`net::ERR_…`) are mapped to these
+reasons by a closed table in `src/main.rs`; one that is not in the table is `unclassified`.
+
+The trace on standard error is one JSON line, `tided.browser-trace/v1`: the browser's version,
+how the page settled, which reader produced the text, counts of requests let through, skipped
+and refused, and the proxy's record of each connection asked for. The keeper reads standard error only when a driver crashes,
+so the trace is for the person running the driver by hand and for the gate. Facts that change
+from run to run stay there and out of the stored files.
+
+### 5.2 Guard
+
+An address may be reached when it is public. In IPv4, refused: private ranges (10/8,
+172.16/12, 192.168/16), carrier-grade NAT (100.64/10), link-local (169.254/16, which holds the
+cloud metadata address), the unspecified and reserved ranges, documentation and benchmarking
+ranges, multicast.
+
+In IPv6 the rule is stated the other way round, because public addresses are handed out of one
+range: an address passes when it lies in `2000::/3` and outside what is set aside within it
+(`2001::/23` for protocols, which holds Teredo, benchmarking and ORCHID; the documentation
+ranges `2001:db8::/32` and `3fff::/20`). Everything else is refused: unique-local, link-local,
+site-local, multicast, the unspecified address, and space nobody has been given. An address
+that carries an IPv4 address (mapped, the NAT64 well-known prefix, 6to4) is judged by its IPv4
+part.
+
+Loopback is allowed only under `TIDED_ALLOW_LOOPBACK=1`, the keeper's switch for tests.
+
+Names that only a local network can answer are refused before any lookup: `localhost` (outside
+tests), names ending in `.internal`, `.local`, `.localdomain`, `.home.arpa` or `.lan`, and names
+of one label. A name is resolved by the driver, and a name with one refused address is refused
+whole. An address must be `http` or `https`, with a host and with no user name or password.
+
+### 5.3 Proxy
+
+A SOCKS5 server on a loopback port chosen by the system, alive for one fetch. It accepts
+`CONNECT` only. For each request it checks, in order: the host is approved; the guard allows
+every address the name resolves to; a connection to one of those addresses succeeds. It then
+relays bytes. It connects to the address it vetted, so a name cannot answer differently between
+the check and the connection.
+
+Each request leaves a record with one of six outcomes: `connected`, `unrequested` (the host was
+not approved), `blocked` (the guard refused it), `no_address`, `unreachable`, `unsupported`.
+The driver reads the record twice: to say why a navigation failed, and to confirm at the end
+that the requested host was reached through the proxy. A page for which the proxy has no
+`connected` record for the requested host is answered as a failure, which is the check that the
+engine honoured its proxy settings on this run.
+
+### 5.4 Browser and supervisor
+
+The browser is found by the request's `browser_path`, then `TIDED_BROWSER`, then the usual
+install paths and names of Chrome, Chromium, Edge and Brave. `TIDED_BROWSER=none` means there is
+none.
+
+It is started headless with a profile directory made for the fetch (mode 0700, under the
+scratch directory the keeper gives the driver, `HOME` pointing into it), the proxy as its only
+route (`--proxy-server`, `--proxy-bypass-list=<-loopback>`, a host resolver rule that answers
+every name but the proxy's as not found), QUIC off, WebRTC limited to proxied routes, images off,
+and CDP on file descriptors 3 and 4 (`--remote-debugging-pipe`). No debugging port is opened.
+The engine's own sandbox stays on: the driver never passes `--no-sandbox`.
+
+The driver starts the browser through a supervisor: the same binary run as
+`tided-driver-browser --supervise`. The supervisor puts the browser in its own process group
+and waits for one of two things: the browser exits, or the supervisor's standard input closes.
+Only the driver holds the other end of that pipe, so it closes when the driver ends for any
+reason, a `kill -9` included. Either way the supervisor ends the browser's process group and
+removes the profile. When the driver is gone before it has read the supervisor's first line,
+the supervisor does the same at once. The driver also ends the browser itself on every path it
+controls: the normal one, a signal (`SIGINT`, `SIGTERM`, `SIGHUP`), and its own deadline.
+
+Chrome exits by itself when its pipe closes (F2). The supervisor is there for what that leaves:
+the profile on disk, child processes of an engine that is slower to notice, and an engine that
+does not exit at all.
+
+The deadline is 75 s plus the wait the request names. The keeper ends a driver at 90 s plus
+that wait, so the driver's typed `timeout` answer comes first.
+
+### 5.5 Session
+
+One navigation in a new browser context that is disposed afterwards. Downloads are denied and
+a dialog is dismissed as it opens.
+
+Every request pauses at `Fetch.requestPaused` and is judged:
+
+- `http` and `https` to an address the guard allows: the host is approved at the proxy, then the
+  request continues.
+- Images, media and fonts: failed in the browser as blocked by the client. A model reads none of
+  them and they are most of a page's bytes.
+- `data:`, `blob:` and `about:` never leave the browser and continue.
+- Anything else, and any address the guard refuses: failed as unreachable. When the refused
+  request is the top frame's document, the fetch ends as `redirect_refused`.
+
+The page is settled when the load event has fired and no request has been in flight for 500 ms,
+or when the wait runs out, whichever comes first. A `wait_selector` is then looked for until the
+same limit. How the page settled (`quiet`, `settle_time`, `load_timeout`) and whether the
+selector was found are in the trace.
+
+Before anything is read, the document the top frame shows must have an answer from a server.
+Its status is the status of the fetch and its address is `final_url`; both come from the
+engine's record of that answer and never from a script in the page. A frame that shows the
+engine's own page for an address that did not load, `about:blank`, or a document a script made
+up has no such answer, and the fetch ends as a failure: `redirect_refused` when the address is
+one the driver does not read, otherwise the reason the proxy recorded for it. The check runs
+again after the read, and a frame that went to another document in between is `render_failed`.
+
+The page is read by a script in an isolated world, so the page's own scripts cannot change what
+the reader sees of the DOM API. It walks the rendered tree and leaves out scripts and styles,
+`nav`, `footer` and `aside`, form controls, embedded media and frames, and anything hidden.
+Headings become `#` lines, list items `- ` lines, preformatted text a fenced block. A table row
+is one line with ` | ` between its cells; a row whose cells hold headings, lists or other
+blocks lays the page out, and is read as those blocks. The same rules hold inside a cell and
+inside preformatted text. Open shadow trees are walked. Links are collected separately, up to
+500.
+
+The walk goes 1,000 elements deep, and a tree deeper than that is cut there with
+`reader_truncated` set (F9). Text over the limit is cut inside the block that crosses it. Half
+of a surrogate pair in the page's text is replaced with U+FFFD, in the reader's output and in
+any message of the engine that carries one.
+
+When the script fails on a page, the engine's own layout text is read instead, within the same
+limit and without the reader's rules. The trace says which reader ran. A request that needs the
+rendered HTML (`raw`, `json` for a page, `keep_raw`) then fails as `render_failed`.
+
+A document that is not HTML (JSON, XML, plain text) is taken as the server sent it. One that is
+not text at all is `content_type_mismatch`.
+
+### 5.6 Shape
+
+| Request | Files |
+|---|---|
+| `shape: page` | `index`: the text, `text/plain` |
+| `shape: raw` | `index`: the rendered HTML, or the document as served when it is not HTML |
+| `shape: json` | `index`: a document that is not HTML, sorted and indented when it parses as JSON and that form fits in `max_bytes`, as served otherwise; for a page, the rendered HTML |
+| `keep_raw: true` | adds `raw`: the rendered HTML |
+| `capture: package` | `index`: a manifest (`tided.capture-package/v1`, the keeper's schema) and `text.txt`, `raw.html`, `links.txt`, `outline.txt`, `data-NN.json`, `data.json` |
+
+`links.txt` is one `<address><tab><text>` line per link, sorted and without repeats, the
+keeper's own form. `outline.txt` is the accessibility tree as indented `role "name"` lines.
+`data-NN.json` are the JSON bodies the page loaded (at most 16, each at most 256 KiB), and
+`data.json` lists them (`tided.browser-data/v1`).
+
+Text is cut at `max_bytes` on a character boundary and the answer says so
+(`reader_truncated`). A shape that cannot be cut (`raw`, `json`) over the limit is `too_large`.
+The limit is on what is written: indenting can make a JSON document several times its size, so
+the indented form is produced under the limit and given up when it passes it.
+A package stays within four times `max_bytes`, which is what the keeper reads back, and its
+manifest says `partial` when anything was cut. Two reads of an unchanged page give the same
+bytes, so the keeper stores one version (verified by both gates).
+
+## 6. Repositories
+
+| Repository | Owns | Relation |
+|---|---|---|
+| [`tided-io/tided`](https://github.com/tided-io/tided) | The keeper, the store, the `fetch-worker` contract, robots and pacing | This driver depends on its wire contract and on nothing in its code. |
+| `tided-io/tided-browser` (this one) | `tided-driver-browser` | Apache-2.0. Built with Cargo; the binary is self-contained. |
+| [`tided-io/tided-plugins`](https://github.com/tided-io/tided-plugins) | `tided-driver-cdp`, `tided-driver-playwright`, document readers | Siblings. They take screenshots and offer tools; this driver does neither. |
+| [`tided-io/tided-spec`](https://github.com/tided-io/tided-spec) | Published schemas | The package manifest follows the keeper's schema. |
+
+The keeper finds the driver as `tided-driver-browser` on `PATH`, or at the path in
+`TIDED_DRIVER_BROWSER`, when a module or a one-shot fetch names the driver `browser`. To build
+the two together: `cargo build --release` here, then run the keeper with
+`TIDED_DRIVER_BROWSER=<checkout>/target/release/tided-driver-browser`.
+
+Dependency direction is one way. A change to the contract is made in `tided-io/tided` first;
+this repository follows it and its keeper gate (§9) shows the two still agree.
+
+## 7. Build roadmap
+
+| Slice | Delivers | Exit |
+|---|---|---|
+| M0 | One page read through a guarded browser, for the keeper | `sh hack/acceptance/m0.sh` prints `m0: PASS`; `sh hack/acceptance/m0_keeper.sh` prints `m0_keeper: PASS`. Done. |
+| M1 | A second platform and a second engine: the M0 gates on Linux; a bench that reads one page set through each candidate engine and records pages read correctly, time and memory; use of an engine that is already running | `sh hack/acceptance/m1.sh` (a skeleton today, red) |
+| M2 | A first release: tagged version, built binaries with checksums, the install path checked on a clean machine | `sh hack/acceptance/m2.sh` (a skeleton today, red) |
+
+[docs/PHASES.md](PHASES.md) holds the same slices as the ledger of record.
+
+## 8. Risks and mitigations
+
+| Risk | Basis | Mitigation | Still to verify |
+|---|---|---|---|
+| A browser version ignores a proxy flag and connects directly. | Inferred: the guard rests on three start-up flags (§3). | Each fetch fails unless the proxy recorded a connection to the requested host. The gate's canary listener shows no unrouted traffic. The trace names the browser version. | Other Chromium-family browsers and versions; Linux. |
+| The browser's own connections leak the fact of a fetch. | Verified (F1). | Refused at the proxy as `unrequested`. | Whether other engines make such connections. |
+| A page exhausts memory or processor time. | Inferred; not measured. | The deadline, the keeper's own kill of the driver's process group, byte limits on every file. | A memory ceiling per fetch. |
+| A fault in the engine lets a page act as the user. | Inferred: the engine runs with the user's rights. | The engine's sandbox stays on; the profile is thrown away. The driver is not a jail. | Running the browser under a separate user or a container is the operator's choice; M1 records what works on Linux. |
+| A name answers with a public address when checked and a private one when used. | Inferred from the code path. | The proxy connects to the address it vetted (§5.3). | A hermetic real-browser case; unit tests cover the proxy alone. |
+| Text in a page is read by a model as an instruction. | Reported: [DR-008](https://github.com/tided-io/tided/blob/main/docs/decisions/DR-008-untrusted-content-mcp-envelope.md). | The driver returns page text as data. The keeper frames it as untrusted content on every read. | None in this repository. |
+| An engine update changes behaviour the driver rests on. | Inferred: which requests are held, how a page settles and the three proxy flags are the engine's behaviour (§3). | Both gates run against the installed browser; the trace records the version. | A gate run per browser release. |
+| A site that sends an incomplete certificate chain fails. | Inferred, not run: the engine fetches the missing certificate from a host no request of the page named, which the proxy refuses. | The failure is typed (`tls_failure`). | A real case, and whether to approve such fetches. |
+| A page sends the frame to another program's scheme (`mailto:`, an application's own). | Inferred: headless Chrome starts no other program. Not tested, because a test could start one. | A request the driver holds with a scheme other than `http` and `https` is failed (§5.5). Whether such a navigation is held at all is not verified. | A test in a container. |
+
+## 9. Verification
+
+Machine: Apple M4 Max, macOS 26.7.3, Google Chrome 159.0.8154.113, rustc 1.101.0, Python
+3.11.12. Date: 2026-12-26.
+
+| Command | Establishes | Result |
+|---|---|---|
+| `cargo test --locked` | The guard's ranges, the proxy's refusals, the session against a scripted engine, shaping and limits, typed failures | 41 passed |
+| `sh hack/acceptance/m0.sh` | 31 cases with a real browser on a loopback site: reading, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
+| `TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` | A keeper built from `tided-io/tided` `main` finds the driver, types its refusals, stores and re-reads kept modules, and stores an unchanged page once | `m0_keeper: PASS` |
+| `sh hack/ci.sh` | All of the above with format, lints and the scrub | `GREEN` |
+
+Not run: Linux and Windows; Chromium, Edge and Brave; a case that reaches the deadline; a
+real-browser case for a name that resolves to a private address (unit tests cover it at the
+proxy); memory use of a fetch; an incomplete certificate chain; a frame sent to another
+program's scheme.
+
+## 10. Prerequisites and decisions
+
+Prerequisites: a Chromium-family browser on the machine; a Rust toolchain to build; Python 3
+for the gates; a TIDED keeper for the keeper gate.
+
+Settled:
+
+- The licence is Apache-2.0 with DCO sign-off.
+- The driver wraps an engine and writes none.
+- The browser's only route is the driver's proxy, and only approved hosts are reached.
+- CDP runs on pipes. No debugging port is opened.
+- One fetch is one browser and one profile, ended by a supervisor.
+- No feature works around a refusal by a site.
+
+Open, with the phase that settles each:
+
+| Decision | Effect | Phase |
+|---|---|---|
+| Which engines the driver supports besides Chrome | Start time, memory, which pages read correctly | M1 |
+| How the guard holds for an engine that is already running (`TIDED_CDP_URL` is not read today) | Whether a shared engine can be used at all | M1 |
+| Reaching the web through an operator's upstream proxy (the guard proxy connects directly today) | Use behind a corporate proxy | M1 |
+| A WebSocket or a service worker to a host no page request named (refused today) | Pages that load data only that way read without it | M1 |
+| Windows (process groups and pipes differ) | A third platform | after M2 |
+| Where `-auto` places this driver among the keeper's browser drivers (last today) | Which driver a default install starts | `tided-io/tided` |
