@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""A loopback site for the acceptance gates.
+
+It serves pages a browser has to run to read, pages that refuse, and addresses that send a
+reader somewhere it must not go. A second listener, the canary, counts every connection made to
+it: the gates use it to show that a connection the driver refused was never made.
+
+usage: site.py STATE_FILE
+The ports are chosen by the system and written to STATE_FILE as JSON once both listeners are up.
+"""
+import http.server
+import json
+import socket
+import sys
+import threading
+
+HITS = {}
+CANARY = {"connections": 0}
+LOCK = threading.Lock()
+PORTS = {}
+
+STATIC = """<!DOCTYPE html>
+<html><head><title>Static page</title><style>.x{color:red}</style></head>
+<body>
+<nav><a href="/app.html">App</a></nav>
+<main>
+<h1>Tide tables</h1>
+<p>High water at <b>06:12</b> and
+   low water at 12:40.</p>
+<ul><li>First item</li><li>Second item<ul><li>Nested item</li></ul></li></ul>
+<table><tr><th>Port</th><th>Height</th></tr><tr><td>Dover</td><td>6.1 m</td></tr></table>
+<pre>line one
+  line two</pre>
+<p hidden>Hidden text</p>
+<p style="display:none">Invisible text</p>
+<a href="/next.html">Next page</a>
+<button>Refresh</button>
+</main>
+<footer>Footer text</footer>
+</body></html>
+"""
+
+APP = """<!DOCTYPE html>
+<html><head><title>Harbour</title></head>
+<body><div id="root">Loading</div><script src="/app.js"></script></body></html>
+"""
+
+APP_JS = """fetch('/api/items.json').then(r => r.json()).then(d => {
+  const root = document.getElementById('root');
+  root.innerHTML = '<h1>' + d.title + '</h1><ul>' +
+    d.items.map(i => '<li>' + i.name + ': ' + i.price + '</li>').join('') + '</ul>';
+});
+"""
+
+ITEMS = {"title": "Harbour prices", "items": [{"name": "Mooring", "price": 12}, {"name": "Slipway", "price": 7}]}
+
+WORKER = """<!DOCTYPE html>
+<html><head><title>Worker</title></head>
+<body><p id="out">waiting</p>
+<script>
+const w = new Worker('/worker.js');
+w.onmessage = e => { document.getElementById('out').textContent = e.data; };
+</script></body></html>
+"""
+
+# A worker's requests are held by the page's reader as the page's own are: one to the page's
+# host, one to another host, one to a metadata address.
+WORKER_JS = """const tries = [
+  ['same-host', '/api/items.json'],
+  ['other-host', 'http://localhost:%(canary)d/canary'],
+  ['metadata', 'http://169.254.169.254/latest/meta-data/'],
+];
+Promise.all(tries.map(([name, url]) =>
+  fetch(url, {mode: 'no-cors'}).then(() => name + ': reached', () => name + ': failed')
+)).then(lines => postMessage(lines.join('; ')));
+"""
+
+# Traffic the page's reader cannot hold: a speculative connection, a socket, and a request made
+# by a service worker. With ?prime the page first makes a request of its own to the same host,
+# which the reader holds and lets through; without it nothing has asked for that host.
+ESCAPE = """<!DOCTYPE html>
+<html><head><title>Escape</title><link rel="preconnect" href="http://localhost:%(canary)d"></head>
+<body><p id="out">waiting</p>
+<script>
+const canary = 'localhost:%(canary)d';
+const results = {};
+const done = () => {
+  if (!('socket' in results) || !('sw' in results) || document.getElementById('done')) return;
+  document.getElementById('out').textContent = 'socket: ' + results.socket + '; service worker: ' + results.sw;
+  const p = document.createElement('p'); p.id = 'done'; p.textContent = 'done'; document.body.appendChild(p);
+};
+const probe = () => {
+  const ws = new WebSocket('ws://' + canary + '/socket');
+  ws.onopen = () => { results.socket = 'open'; done(); };
+  ws.onerror = () => { results.socket = 'closed'; done(); };
+  navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(reg => {
+    navigator.serviceWorker.onmessage = e => { results.sw = e.data; done(); };
+    reg.active.postMessage('http://' + canary + '/canary');
+  }).catch(() => { results.sw = 'unavailable'; done(); });
+  setTimeout(() => { results.socket ??= 'no answer'; results.sw ??= 'no answer'; done(); }, 8000);
+};
+if (location.search === '?prime') {
+  fetch('http://' + canary + '/canary', {mode: 'no-cors'}).then(probe, probe);
+} else {
+  probe();
+}
+</script></body></html>
+"""
+
+SW_JS = """self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('message', e => {
+  fetch(e.data, {mode: 'no-cors'}).then(() => 'reached', () => 'failed').then(r => e.source.postMessage(r));
+});
+"""
+
+CROSS = """<!DOCTYPE html>
+<html><head><title>Cross</title></head>
+<body><p>Own text.</p><script src="http://localhost:%(site)d/cross.js"></script></body></html>
+"""
+
+SHADOW = """<!DOCTYPE html>
+<html><head><title>Shadow</title></head>
+<body><tide-card><span>Slotted text</span></tide-card>
+<script>
+customElements.define('tide-card', class extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({mode: 'open'}).innerHTML = '<h2>Shadow heading</h2><slot></slot>';
+  }
+});
+</script></body></html>
+"""
+
+LATE = """<!DOCTYPE html>
+<html><head><title>Late</title></head>
+<body><p>Early text.</p>
+<script>setTimeout(() => { const p = document.createElement('p'); p.id = 'late'; p.textContent = 'Late text.'; document.body.appendChild(p); }, 1500);</script>
+</body></html>
+"""
+
+# What a reader must leave out wherever it sits: hidden text and navigation inside a table cell,
+# a gutter of line numbers in preformatted text. The second table lays the page out and is read
+# as the blocks it holds.
+CELLS = """<!DOCTYPE html>
+<html><head><title>Cells</title></head>
+<body>
+<table>
+<tr><th>Port</th><th>Height</th></tr>
+<tr><td><span aria-hidden="true">secret </span>Dover</td><td>6.1 m<span style="display:none"> hidden</span></td></tr>
+<tr><td><nav>Menu</nav>Calais</td><td><b>7.0</b> m</td></tr>
+<tr hidden><td>Hidden row</td><td>0</td></tr>
+</table>
+<table>
+<tr><td><h2>Left column</h2><p>Left text.</p></td><td><h2>Right column</h2><ul><li>One</li><li>Two</li></ul></td></tr>
+</table>
+<pre><span aria-hidden="true">1 </span>first
+<span aria-hidden="true">2 </span>  second</pre>
+</body></html>
+"""
+
+# Text with half of a surrogate pair in it, in every place the engine passes a page's strings on.
+HALVES = """<!DOCTYPE html>
+<html><head><title>Halves</title></head>
+<body><p id="p"></p><a id="a" href="/next.html"></a>
+<script>
+document.title = 'Halves \\ud83d';
+document.getElementById('p').textContent = 'before \\ud83d after';
+document.getElementById('a').textContent = 'Next \\ude00';
+alert('stop \\ud83d');
+</script></body></html>
+"""
+
+# A tree deeper than the reader walks. It is kept well inside what the engine lays out: a few
+# hundred levels further down, the engine fails on the page by itself.
+DEEP = """<!DOCTYPE html>
+<html><head><title>Deep</title></head>
+<body><p>Above the deep part.</p><div id="top"></div><p>Below the deep part.</p>
+<script>
+let at = document.getElementById('top');
+for (let i = 0; i < 1200; i++) { const d = document.createElement('div'); at.appendChild(d); at = d; }
+at.textContent = 'At the bottom.';
+</script></body></html>
+"""
+
+PAGES = {
+    "/cells.html": ("text/html", CELLS),
+    "/halves.html": ("text/html", HALVES),
+    "/deep.html": ("text/html", DEEP),
+    "/jsprivate.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>location.replace('http://10.255.255.1/secret');</script>"),
+    "/metaprivate.html": ("text/html", "<!DOCTYPE html><title>Moving</title><meta http-equiv='refresh' content='0;url=http://169.254.169.254/latest/meta-data/'><p>Before.</p>"),
+    "/jsblank.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>location.replace('about:blank');</script>"),
+    "/jsblob.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>location.replace(URL.createObjectURL(new Blob(['<p>Made up.</p>'], {type: 'text/html'})));</script>"),
+    "/numbers.json": ("application/json", "[" + "1," * 30000 + "1]"),
+    "/static.html": ("text/html; charset=utf-8", STATIC),
+    "/app.html": ("text/html; charset=utf-8", APP),
+    "/app.js": ("text/javascript", APP_JS),
+    "/api/items.json": ("application/json", json.dumps(ITEMS)),
+    "/worker.html": ("text/html", WORKER),
+    "/shadow.html": ("text/html", SHADOW),
+    "/late.html": ("text/html", LATE),
+    "/cross.js": ("text/javascript", "document.write('<p>Cross-host script ran.</p>');"),
+    "/sw.js": ("text/javascript", SW_JS),
+    "/dialog.html": ("text/html", "<!DOCTYPE html><title>Dialog</title><p>Before the dialog.</p><script>alert('stop'); confirm('sure?'); document.write('<p>After the dialog.</p>');</script>"),
+    "/poll.html": ("text/html", "<!DOCTYPE html><title>Poll</title><p>Polling page.</p><script>setInterval(() => fetch('/api/items.json?' + Date.now()), 100);</script>"),
+    "/jsmove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/static.html');</script>"),
+    "/jsmissing.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/missing');</script>"),
+    "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),
+    "/data.json": ("application/json", '{"b":[1,2],"a":"x"}'),
+    "/feed.xml": ("application/xml", '<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title></channel></rss>'),
+    "/big.html": ("text/html", "<!DOCTYPE html><title>Big</title><p>" + ("tide " * 60000) + "</p>"),
+    "/unicode.html": ("text/html; charset=utf-8", "<!DOCTYPE html><title>Tid\u00e9</title><p>" + ("\u6f6e\u6c50\u8868 " * 400) + "</p>"),
+}
+
+REFUSALS = {
+    "/missing": (404, "<!DOCTYPE html><title>Not found</title><h1>Not here</h1>", {}),
+    "/empty404": (404, "", {}),
+    "/forbidden": (403, "<!DOCTYPE html><title>Forbidden</title><h1>Access denied</h1><p>Enable JavaScript to continue.</p>", {}),
+    "/busy": (429, "<!DOCTYPE html><title>Busy</title><h1>Slow down</h1>", {"Retry-After": "7"}),
+    "/error": (500, "<!DOCTYPE html><title>Error</title><h1>Server error</h1>", {}),
+}
+
+REDIRECTS = {
+    "/redirect": "/static.html",
+    "/toprivate": "http://10.255.255.1/secret",
+    "/tometadata": "http://169.254.169.254/latest/meta-data/",
+    "/tofile": "file:///etc/hosts",
+}
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, ctype, body, headers=None):
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/__hits":
+            with LOCK:
+                state = {"paths": dict(HITS), "canary_connections": CANARY["connections"]}
+            return self.send(200, "application/json", json.dumps(state))
+        with LOCK:
+            HITS[path] = HITS.get(path, 0) + 1
+        if path in PAGES:
+            ctype, body = PAGES[path]
+            return self.send(200, ctype, body)
+        if path == "/worker.js":
+            return self.send(200, "text/javascript", WORKER_JS % {"canary": PORTS["canary"]})
+        if path == "/escape.html":
+            return self.send(200, "text/html", ESCAPE % {"canary": PORTS["canary"]})
+        if path == "/cross.html":
+            return self.send(200, "text/html", CROSS % {"site": PORTS["site"]})
+        if path == "/jsdead.html":
+            # The page sends its frame to a port nothing listens on.
+            body = "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>location.replace('http://127.0.0.1:%d/gone');</script>"
+            return self.send(200, "text/html", body % PORTS["dead"])
+        if path in REFUSALS:
+            status, body, headers = REFUSALS[path]
+            return self.send(status, "text/html", body, headers)
+        if path in REDIRECTS:
+            return self.send(302, "text/html", "", {"Location": REDIRECTS[path]})
+        if path == "/paper.pdf":
+            return self.send(200, "application/pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+        if path == "/pixel.png":
+            return self.send(200, "image/png", b"\x89PNG\r\n\x1a\n")
+        return self.send(404, "text/html", "<!DOCTYPE html><title>Not found</title><h1>Not here</h1>")
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def canary(sock):
+    while True:
+        conn, _ = sock.accept()
+        with LOCK:
+            CANARY["connections"] += 1
+        try:
+            conn.settimeout(2)
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+def main():
+    state_file = sys.argv[1]
+    site = Server(("127.0.0.1", 0), Site)
+    # The canary listens on every loopback spelling the browser might try for "localhost".
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(64)
+    PORTS["site"] = site.server_address[1]
+    PORTS["canary"] = listener.getsockname()[1]
+    # A port nothing listens on: bound once so the system does not hand it out again soon.
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    PORTS["dead"] = dead.getsockname()[1]
+    dead.close()
+    threading.Thread(target=canary, args=(listener,), daemon=True).start()
+    with open(state_file, "w") as f:
+        json.dump(PORTS, f)
+    site.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

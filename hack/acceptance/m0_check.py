@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Checks the driver against a real browser and the loopback site of site.py.
+
+usage: m0_check.py DRIVER STATE_FILE TMPDIR
+Every case runs the driver as the keeper does: one JSON request on standard input, an
+environment with no HOME, and a temporary directory of its own. Prints one line per case and
+exits 1 when any case fails.
+"""
+import base64
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+DRIVER, STATE_FILE, TMP = sys.argv[1], sys.argv[2], sys.argv[3]
+PORTS = json.load(open(STATE_FILE))
+SITE = "http://127.0.0.1:%d" % PORTS["site"]
+FAILED = []
+RAN = 0
+
+
+def env(loopback=True):
+    e = {"PATH": os.environ.get("PATH", ""), "TMPDIR": TMP, "TEMP": TMP, "TMP": TMP}
+    if loopback:
+        e["TIDED_ALLOW_LOOPBACK"] = "1"
+    if os.environ.get("TIDED_BROWSER"):
+        e["TIDED_BROWSER"] = os.environ["TIDED_BROWSER"]
+    return e
+
+
+class Answer:
+    def __init__(self, proc_out, proc_err, code):
+        self.code = code
+        self.stdout = proc_out
+        lines = [l for l in proc_out.decode("utf-8").split("\n") if l.strip()]
+        self.lines = len(lines)
+        self.json = json.loads(lines[0]) if lines else {}
+        self.files = {f["path"]: base64.b64decode(f["content"]) for f in self.json.get("files", [])}
+        self.mimes = {f["path"]: f["mime_type"] for f in self.json.get("files", [])}
+        self.trace = {}
+        for line in proc_err.decode("utf-8", "replace").split("\n"):
+            if line.startswith('{"schema":"tided.browser-trace/v1"'):
+                self.trace = json.loads(line)
+
+    def text(self, path="index"):
+        return self.files[path].decode("utf-8")
+
+    def get(self, key, default=None):
+        return self.json.get(key, default)
+
+
+def run(request, loopback=True, timeout=120):
+    if "source" in request and request["source"].startswith("/"):
+        request = dict(request, source=SITE + request["source"])
+    p = subprocess.run([DRIVER, "fetch-worker"], input=json.dumps(request).encode(), capture_output=True, env=env(loopback), cwd=TMP, timeout=timeout)
+    return Answer(p.stdout, p.stderr, p.returncode)
+
+
+def hits():
+    with urllib.request.urlopen(SITE + "/__hits", timeout=10) as r:
+        return json.load(r)
+
+
+def case(name):
+    def wrap(fn):
+        global RAN
+        RAN += 1
+        try:
+            fn()
+            print("PASS  %s" % name)
+        except AssertionError as e:
+            FAILED.append(name)
+            print("FAIL  %s: %s" % (name, e))
+        except Exception as e:  # a crash of the check is a failure of the case
+            FAILED.append(name)
+            print("FAIL  %s: %s: %s" % (name, type(e).__name__, e))
+        return fn
+    return wrap
+
+
+def eq(got, want, what=""):
+    assert got == want, "%s: got %r, want %r" % (what, got, want)
+
+
+def answered_once(a):
+    eq(a.code, 0, "exit code")
+    eq(a.lines, 1, "lines on standard output")
+
+
+def fetched(a, status=200):
+    answered_once(a)
+    assert not a.get("error"), "error: %s" % a.get("error")
+    eq(a.get("status"), status, "status")
+    assert "index" in a.files, "no index file"
+
+
+def failed(a, outcome=None, reason=None, status=None):
+    answered_once(a)
+    assert a.get("error"), "no error in %r" % a.json
+    eq(a.files, {}, "files")
+    if outcome is not None:
+        eq((a.get("outcome"), a.get("reason")), (outcome, reason), "outcome")
+    if status is not None:
+        eq(a.get("status"), status, "status")
+
+
+def only_the_site_was_reached(a, extra_hosts=()):
+    """Every connection that was made went to the site: nothing the browser tried for itself did."""
+    assert a.trace, "no trace line on standard error"
+    allowed = {"127.0.0.1"} | set(extra_hosts)
+    for d in a.trace["dials"]:
+        if d["outcome"] == "connected":
+            assert d["host"] in allowed and d["port"] == PORTS["site"], "a connection was made to %s:%s" % (d["host"], d["port"])
+
+
+STATIC_TEXT = """# Tide tables
+High water at 06:12 and low water at 12:40.
+- First item
+- Second item
+  - Nested item
+Port | Height
+Dover | 6.1 m
+```
+line one
+  line two
+```
+Next page Refresh
+"""
+
+
+@case("a static page is read as structured text with its status")
+def _():
+    a = run({"source": "/static.html", "shape": "page"})
+    fetched(a)
+    eq(a.text(), STATIC_TEXT, "text")
+    eq((a.get("content_type"), a.mimes["index"], list(a.files)), ("text/plain", "text/plain", ["index"]), "shape")
+    eq(a.get("final_url"), SITE + "/static.html", "final_url")
+    assert a.get("raw_bytes", 0) > 0 and not a.get("reader_truncated")
+    eq(a.trace["settled"], "quiet", "settled")
+    assert a.trace["browser"], "the trace names no browser"
+    only_the_site_was_reached(a)
+
+
+@case("a page built by script is read after the script ran")
+def _():
+    a = run({"source": "/app.html"})
+    fetched(a)
+    eq(a.text(), "# Harbour prices\n- Mooring: 12\n- Slipway: 7\n", "text")
+    only_the_site_was_reached(a)
+
+
+@case("a package holds the text, the HTML, the outline and the JSON the page loaded")
+def _():
+    a = run({"source": "/app.html", "capture": "package", "driver": "browser"})
+    fetched(a)
+    eq(sorted(a.files), ["data-01.json", "data.json", "index", "outline.txt", "raw.html", "text.txt"], "files")
+    eq(a.get("content_type"), "application/json", "content_type")
+    m = json.loads(a.text())
+    eq((m["schema"], m["capture"], m["representation"], m["driver"], m["http_status"]), ("tided.capture-package/v1", "package", "rendered_dom", "browser", 200), "manifest")
+    eq([x["path"] for x in m["artifacts"]], sorted(p for p in a.files if p != "index"), "artifacts")
+    for x in m["artifacts"]:
+        eq((x["bytes"], x["sha256"]), (len(a.files[x["path"]]), hashlib.sha256(a.files[x["path"]]).hexdigest()), x["path"])
+    eq(m["features"]["coverage_status"], "complete", "coverage")
+    eq(a.text("text.txt"), "# Harbour prices\n- Mooring: 12\n- Slipway: 7\n", "text.txt")
+    assert "<h1>Harbour prices</h1>" in a.text("raw.html"), "raw.html is not the rendered page"
+    eq(json.loads(a.text("data-01.json"))["items"][0], {"name": "Mooring", "price": 12}, "data-01.json")
+    d = json.loads(a.text("data.json"))
+    eq((d["schema"], d["responses"][0]["path"], d["responses"][0]["url"], d["responses"][0]["status"]), ("tided.browser-data/v1", "data-01.json", SITE + "/api/items.json", 200), "data.json")
+    assert 'heading[1] "Harbour prices"' in a.text("outline.txt"), "outline: %r" % a.text("outline.txt")
+    # An unchanged page is the same bytes on a second read.
+    b = run({"source": "/app.html", "capture": "package", "driver": "browser"})
+    eq({p: hashlib.sha256(c).hexdigest() for p, c in b.files.items()}, {p: hashlib.sha256(c).hexdigest() for p, c in a.files.items()}, "second read")
+
+
+@case("the links of a page come out one per line in a fixed order")
+def _():
+    a = run({"source": "/static.html", "capture": "package"})
+    fetched(a)
+    eq(a.text("links.txt"), "%s/app.html\tApp\n%s/next.html\tNext page\n" % (SITE, SITE), "links.txt")
+    assert 'button "Refresh"' in a.text("outline.txt"), "outline: %r" % a.text("outline.txt")
+
+
+@case("a redirect is followed and the final address reported")
+def _():
+    a = run({"source": "/redirect"})
+    fetched(a)
+    eq((a.get("final_url"), a.text()), (SITE + "/static.html", STATIC_TEXT), "redirect")
+
+
+@case("a refusal by the site is its status and no content")
+def _():
+    for path, status in (("/missing", 404), ("/empty404", 404), ("/forbidden", 403), ("/busy", 429), ("/error", 500)):
+        a = run({"source": path})
+        failed(a, status=status)
+        eq(a.get("outcome", ""), "", "%s: the keeper classes a status" % path)
+    eq(run({"source": "/busy"}).get("retry_after_s"), 7, "retry_after_s")
+
+
+@case("a redirect to a private or local address is refused")
+def _():
+    for path in ("/toprivate", "/tometadata"):
+        failed(run({"source": path}), "failed_permanent", "redirect_refused")
+    a = run({"source": "/tofile"})
+    failed(a)
+    assert a.get("outcome") in ("failed_permanent", "failed_retryable"), a.json
+
+
+@case("a page that sends the frame elsewhere is read where it ends")
+def _():
+    a = run({"source": "/jsmove.html"})
+    fetched(a)
+    eq((a.get("final_url"), a.text()), (SITE + "/static.html", STATIC_TEXT), "moved")
+    failed(run({"source": "/jsmissing.html"}), status=404)
+
+
+@case("a page that sends the frame to an address that does not load is a failure, never content")
+def _():
+    # The engine shows a page of its own for an address it could not load. That page is no
+    # answer from any server and is never handed on as the page.
+    a = run({"source": "/jsdead.html"})
+    failed(a, "failed_retryable", "connection_failed")
+    assert "127.0.0.1:%d" % PORTS["dead"] in a.get("error"), a.get("error")
+    for path in ("/jsprivate.html", "/metaprivate.html"):
+        a = run({"source": path})
+        failed(a, "failed_permanent", "redirect_refused")
+        # The engine may try a connection of its own for the address before the request is held.
+        # The proxy is what stops it: nothing approved the host, so nothing was connected.
+        asked = {d["outcome"] for d in a.trace["dials"] if d["host"] in ("10.255.255.1", "169.254.169.254")}
+        assert asked <= {"unrequested"}, "the proxy's record for the address: %r" % asked
+    # A document the page made up has no server behind it either.
+    for path in ("/jsblank.html", "/jsblob.html"):
+        failed(run({"source": path}), "failed_permanent", "redirect_refused")
+
+
+@case("a worker's requests are held like the page's own")
+def _():
+    a = run({"source": "/worker.html"})
+    fetched(a)
+    eq(a.text(), "same-host: reached; other-host: reached; metadata: failed\n", "what the worker could reach")
+    assert any("169.254.169.254" in r for r in a.trace["refused"]), "refused: %r" % a.trace["refused"]
+    assert not any(d["host"] == "169.254.169.254" for d in a.trace["dials"]), "the metadata address was asked of the proxy"
+
+
+def canary_record(a):
+    return {d["outcome"] for d in a.trace["dials"] if d["host"] == "localhost" and d["port"] == PORTS["canary"]}
+
+
+@case("a host no held request named is never reached, whatever asks for it")
+def _():
+    # A speculative connection, a socket and a service worker's request: none is a request the
+    # page reader holds, so only the driver's proxy stands between them and the network.
+    before = hits()["canary_connections"]
+    a = run({"source": "/escape.html", "render_wait_ms": 20000, "wait_selector": "#done"})
+    fetched(a)
+    eq(a.text(), "socket: closed; service worker: failed\ndone\n", "what the page could reach")
+    eq(hits()["canary_connections"], before, "connections to the canary")
+    eq(canary_record(a), {"unrequested"}, "the proxy's record for the canary host")
+    only_the_site_was_reached(a)
+
+
+@case("the same traffic goes through once a held request has named the host")
+def _():
+    # The control for the case above: the probes do connect when the host is approved.
+    before = hits()["canary_connections"]
+    a = run({"source": "/escape.html?prime", "render_wait_ms": 20000, "wait_selector": "#done"})
+    fetched(a)
+    eq(a.text(), "socket: closed; service worker: reached\ndone\n", "what the page could reach")
+    assert hits()["canary_connections"] >= before + 3, "connections to the canary: %d, was %d" % (hits()["canary_connections"], before)
+    assert "connected" in canary_record(a), canary_record(a)
+
+
+@case("a script from another host the page asks for is loaded")
+def _():
+    a = run({"source": "/cross.html"})
+    fetched(a)
+    eq(a.text(), "Own text.\nCross-host script ran.\n", "text")
+    only_the_site_was_reached(a, extra_hosts=("localhost",))
+
+
+@case("a dialog does not stop the read")
+def _():
+    started = time.time()
+    a = run({"source": "/dialog.html"})
+    fetched(a)
+    eq(a.text(), "Before the dialog.\nAfter the dialog.\n", "text")
+    assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
+
+
+@case("a page that never goes quiet is read when its time is up")
+def _():
+    started = time.time()
+    a = run({"source": "/poll.html", "render_wait_ms": 1500})
+    fetched(a)
+    eq((a.text(), a.trace["settled"]), ("Polling page.\n", "settle_time"), "poll")
+    assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
+
+
+@case("text in an open shadow tree is read")
+def _():
+    a = run({"source": "/shadow.html"})
+    fetched(a)
+    eq(a.text(), "## Shadow heading\nSlotted text\n", "text")
+
+
+@case("what is hidden or left out is left out inside a table cell and preformatted text too")
+def _():
+    a = run({"source": "/cells.html"})
+    fetched(a)
+    eq(a.text(), "Port | Height\nDover | 6.1 m\nCalais | 7.0 m\n## Left column\nLeft text.\n## Right column\n- One\n- Two\n```\nfirst\n  second\n```\n", "text")
+    eq(a.trace.get("reader"), "script", "reader")
+
+
+@case("half a character in a page's text does not stop the read")
+def _():
+    started = time.time()
+    a = run({"source": "/halves.html", "capture": "package", "keep_raw": True})
+    fetched(a)
+    eq(a.text("text.txt"), "before \ufffd after\nNext \ufffd\n", "text")
+    eq(a.text("links.txt"), "%s/next.html\tNext \ufffd\n" % SITE, "links")
+    eq(a.trace.get("reader"), "script", "reader")
+    assert "outline.txt" in a.files and "before \ufffd after" in a.text("outline.txt"), "outline: %r" % a.files.get("outline.txt")
+    assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
+
+
+@case("a tree too deep to walk is cut, not a failure")
+def _():
+    a = run({"source": "/deep.html"})
+    fetched(a)
+    eq((a.text(), a.get("reader_truncated"), a.trace.get("reader")), ("Above the deep part.\nBelow the deep part.\n", True, "script"), "deep")
+
+
+@case("a selector is waited for")
+def _():
+    a = run({"source": "/late.html", "render_wait_ms": 8000, "wait_selector": "#late"})
+    fetched(a)
+    eq((a.text(), a.trace.get("selector")), ("Early text.\nLate text.\n", "found"), "found")
+    a = run({"source": "/late.html", "render_wait_ms": 600, "wait_selector": "#never"})
+    fetched(a)
+    eq((a.text(), a.trace.get("selector")), ("Early text.\n", "missing"), "missing")
+
+
+@case("images, media and fonts are not fetched")
+def _():
+    a = run({"source": "/img.html"})
+    fetched(a)
+    eq(a.text(), "Text beside an image.\n", "text")
+    assert a.trace["skipped"] >= 2, "skipped: %r" % a.trace["skipped"]
+    paths = hits()["paths"]
+    eq([paths.get(p, 0) for p in ("/pixel.png", "/font.woff2", "/clip.mp4")], [0, 0, 0], "requests that reached the site")
+
+
+@case("a document that is not HTML is read as the server sent it")
+def _():
+    a = run({"source": "/data.json", "shape": "json"})
+    fetched(a)
+    eq((a.get("content_type"), a.text()), ("application/json", '{\n  "a": "x",\n  "b": [\n    1,\n    2\n  ]\n}\n'), "json")
+    a = run({"source": "/data.json", "shape": "raw"})
+    fetched(a)
+    eq((a.get("content_type"), a.text()), ("application/json", '{"b":[1,2],"a":"x"}'), "raw")
+    a = run({"source": "/feed.xml", "shape": "raw"})
+    fetched(a)
+    # The browser names the type by what it finds in the document.
+    assert a.get("content_type", "").endswith("xml"), a.get("content_type")
+    eq(a.text(), '<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title></channel></rss>', "xml")
+    failed(run({"source": "/paper.pdf"}), "failed_permanent", "content_type_mismatch")
+    # A page asked for as JSON is a page: its rendered HTML, never its text parsed as a number.
+    a = run({"source": "/static.html", "shape": "json"})
+    fetched(a)
+    assert a.get("content_type") == "text/html" and "<h1>Tide tables</h1>" in a.text(), a.get("content_type")
+
+
+@case("the byte limit is held")
+def _():
+    a = run({"source": "/big.html", "max_bytes": 65536})
+    fetched(a)
+    assert a.get("reader_truncated") is True and len(a.files["index"]) <= 65536, (a.get("reader_truncated"), len(a.files["index"]))
+    # One block longer than the limit is cut, not emptied.
+    assert len(a.files["index"]) > 65000 and a.text().startswith("tide tide tide"), (len(a.files["index"]), a.text()[:40])
+    failed(run({"source": "/big.html", "shape": "raw", "max_bytes": 65536}), "failed_config", "too_large")
+    # A JSON document is 60,003 bytes as served and two and a half times that indented: it is
+    # kept as served, within the limit. Over the limit as served, it is refused whole.
+    a = run({"source": "/numbers.json", "shape": "json", "max_bytes": 65536})
+    fetched(a)
+    eq((len(a.files["index"]), a.text()[:8], a.get("content_type")), (60003, "[1,1,1,1", "application/json"), "numbers.json")
+    failed(run({"source": "/numbers.json", "shape": "json", "max_bytes": 1000}), "failed_config", "too_large")
+    a = run({"source": "/unicode.html", "max_bytes": 1000})
+    fetched(a)
+    assert a.get("reader_truncated") is True and len(a.files["index"]) <= 1000
+    a.text()  # still whole characters
+
+
+@case("failures before and around the browser are answered by kind")
+def _():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    closed = s.getsockname()[1]
+    s.close()
+    failed(run({"source": "http://127.0.0.1:%d/" % closed}), "failed_retryable", "connection_failed")
+    failed(run({"source": "/static.html", "browser_path": "none"}), "failed_config", "no_browser")
+    failed(run({"source": "/static.html", "shape": "feed"}), "failed_config", "invalid_request")
+    failed(run({"source": "/static.html", "capture": "screenshot"}), "failed_config", "invalid_request")
+    p = subprocess.run([DRIVER], input=b"not json", capture_output=True, env=env(), cwd=TMP, timeout=30)
+    failed(Answer(p.stdout, p.stderr, p.returncode), "failed_config", "invalid_request")
+
+
+@case("the driver answers when nobody reads its standard error")
+def _():
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        p = subprocess.run([DRIVER, "fetch-worker"], input=json.dumps({"source": SITE + "/static.html"}).encode(), stdout=subprocess.PIPE, stderr=w, env=env(), cwd=TMP, timeout=120)
+    finally:
+        os.close(w)
+    a = Answer(p.stdout, b"", p.returncode)
+    fetched(a)
+    eq(a.text(), STATIC_TEXT, "text")
+
+
+@case("loopback is refused outside tests, before any browser starts")
+def _():
+    before = hits()["paths"].get("/static.html", 0)
+    for source in (SITE + "/static.html", "http://localhost:%d/static.html" % PORTS["site"]):
+        a = run({"source": source}, loopback=False)
+        failed(a, "failed_config", "blocked_host")
+        eq(a.trace, {}, "a browser was started")
+    eq(hits()["paths"].get("/static.html", 0), before, "requests that reached the site")
+
+
+def browsers():
+    """The processes of browsers this gate's driver started: they carry the gate's directory."""
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    return [l for l in out.split("\n") if ("--user-data-dir=%s/tided-browser-" % TMP) in l]
+
+
+def profiles():
+    return [n for n in os.listdir(TMP) if n.startswith("tided-browser-")]
+
+
+def wait_for(cond, seconds):
+    until = time.time() + seconds
+    while time.time() < until:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return cond()
+
+
+@case("no browser and no profile is left after the fetches above")
+def _():
+    assert wait_for(lambda: not browsers(), 5), "browser processes left: %d" % len(browsers())
+    eq(profiles(), [], "profile directories left")
+
+
+def start_long():
+    req = json.dumps({"source": SITE + "/poll.html", "render_wait_ms": 60000}).encode()
+    p = subprocess.Popen([DRIVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(), cwd=TMP)
+    p.stdin.write(req)
+    p.stdin.close()
+    assert wait_for(lambda: len(browsers()) > 0, 20), "the browser did not start"
+    time.sleep(1.0)
+    return p
+
+
+@case("asking the driver to stop ends the browser and removes the profile")
+def _():
+    p = start_long()
+    p.send_signal(signal.SIGTERM)
+    eq(p.wait(timeout=15), 128 + signal.SIGTERM, "exit code")
+    assert wait_for(lambda: not browsers(), 10), "browser processes left: %d" % len(browsers())
+    eq(profiles(), [], "profile directories left")
+
+
+@case("a browser does not outlive a driver that is killed")
+def _():
+    p = start_long()
+    p.kill()
+    p.wait(timeout=15)
+    assert wait_for(lambda: not browsers(), 15), "browser processes left after the driver was killed: %d" % len(browsers())
+    assert wait_for(lambda: not profiles(), 15), "profile directories left after the driver was killed: %r" % profiles()
+
+
+@case("a browser does not outlive a driver whose process group is killed")
+def _():
+    # What the keeper does when it cancels a fetch: it kills the driver's whole process group.
+    req = json.dumps({"source": SITE + "/poll.html", "render_wait_ms": 60000}).encode()
+    p = subprocess.Popen([DRIVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(), cwd=TMP, start_new_session=True)
+    p.stdin.write(req)
+    p.stdin.close()
+    assert wait_for(lambda: len(browsers()) > 0, 20), "the browser did not start"
+    time.sleep(1.0)
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait(timeout=15)
+    assert wait_for(lambda: not browsers(), 15), "browser processes left: %d" % len(browsers())
+    assert wait_for(lambda: not profiles(), 15), "profile directories left: %r" % profiles()
+
+
+@case("a supervisor whose driver is already gone ends what it started and removes the profile")
+def _():
+    # The supervisor writes one line for the driver. Here nobody is there to read it, as when
+    # the driver was killed between starting the supervisor and reading the line.
+    profile = os.path.join(TMP, "tided-browser-orphan")
+    os.makedirs(os.path.join(profile, "home"))
+    marker = "tided-gate-orphan-%d" % os.getpid()
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        p = subprocess.Popen([DRIVER, "--supervise", profile, sys.executable, "-c", "import time; time.sleep(600)", marker],
+                             stdin=subprocess.PIPE, stdout=w, stderr=subprocess.PIPE, env=env(), cwd=TMP)
+    finally:
+        os.close(w)
+    try:
+        eq(p.wait(timeout=20), 0, "exit code")
+    finally:
+        p.stdin.close()
+    left = lambda: [l for l in subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout.split("\n") if marker in l]
+    assert wait_for(lambda: not left(), 10), "what the supervisor started is still running: %r" % left()
+    assert not os.path.exists(profile), "the profile was left"
+
+
+print("m0_check: %d cases, %d failed" % (RAN, len(FAILED)))
+sys.exit(1 if FAILED else 0)
