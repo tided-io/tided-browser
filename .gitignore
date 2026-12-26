@@ -1,0 +1,6 @@
+target/
+.DS_Store
+*.log
+hack/private-terms
+__pycache__/
+.claude/

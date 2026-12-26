@@ -1,0 +1,27 @@
+[package]
+name = "tided-driver-browser"
+version = "0.1.0-dev"
+edition = "2021"
+license = "Apache-2.0"
+description = "A TIDED fetch driver that reads one web page with a browser engine and answers in the shape a model reads: text, an accessibility outline and the JSON the page loaded."
+repository = "https://github.com/tided-io/tided-browser"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "tided-driver-browser"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+url = "2.5.9"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
