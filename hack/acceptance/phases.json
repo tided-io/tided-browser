@@ -1,0 +1,10 @@
+{
+  "schema": "acceptance/v1",
+  "note": "One gate per phase. exit 0 = met. A skeleton gate always exits 1 until the phase's gate sub-phase replaces it; hack/ci.sh pins that skeletons stay red. A gate that lists optional_requires exits 3 when that prerequisite is absent, and hack/ci.sh then reports it as not run.",
+  "gates": {
+    "M0": { "script": "hack/acceptance/m0.sh", "tier": "e2e", "depends_on": [], "requires": ["cargo", "python3", "chromium-family browser", "loopback"], "manual": false, "skeleton": false },
+    "M0.3": { "script": "hack/acceptance/m0_keeper.sh", "tier": "e2e", "depends_on": ["M0"], "requires": ["cargo", "python3", "chromium-family browser", "loopback"], "optional_requires": ["a TIDED keeper binary (TIDED_BIN or tided on PATH)"], "manual": false, "skeleton": false },
+    "M1": { "script": "hack/acceptance/m1.sh", "tier": "e2e", "depends_on": ["M0"], "requires": ["cargo", "python3", "loopback"], "manual": false, "skeleton": true },
+    "M2": { "script": "hack/acceptance/m2.sh", "tier": "e2e", "depends_on": ["M1"], "requires": ["cargo", "python3"], "manual": false, "skeleton": true }
+  }
+}
