@@ -8,7 +8,7 @@ work stays in [docs/PHASES.md](PHASES.md).
 |---|---|
 | Standard | `method.programs` v1.1: six baseline responsibilities and two setup verdicts (`baseline assembled`, `baseline demonstrated`) |
 | Reference | `k3sm-io/k3sm` at `8429efe09bf880ac847df6a335db9f51022b8efe` (2026-11-10); the comparison follows the mapping already made for `tided-io/tided` in its own setup review |
-| Project revision reviewed | The first commits of `tided-io/tided-browser`, 2026-12-26: M0 built and gated on macOS (Apple silicon) with Chrome 159 |
+| Project revision reviewed | `tided-io/tided-browser` `main` at `a1e748b`, 2026-12-26: M0 built and gated on macOS (Apple silicon) with Chrome 159 |
 | Reviewed by | `@veronaimars` (maintainer self-review; one independent code review of the guard, recorded in [design/m0-review.md](design/m0-review.md)) |
 | Overall verdict | **Baseline assembled. Not yet baseline demonstrated** (pending a release, a second platform, and a page for the driver on the program's site). |
 
@@ -60,8 +60,23 @@ in unit tests only; the real-browser gate has no hermetic name for it.
 
 ## Fresh-checkout walk
 
-Recorded after publication: see the last section of this file's history. Until then this
-section says only that it has not been done.
+Walked on 2026-12-26 from the published repository at `a1e748b`, in an empty directory on the
+review machine (macOS 26.7.3, Chrome 159.0.8154.113, rustc 1.101.0), with a keeper built from
+`tided-io/tided` `main` at `06de2cf` and a keeper home made for the walk. Each row is a step of
+[user/quickstart.md](user/quickstart.md), run as written there.
+
+| Step | Command | Result |
+|---|---|---|
+| 2. Build | `git clone https://github.com/tided-io/tided-browser`, `cargo build --release`, `./target/release/tided-driver-browser --version` | Built. Prints `tided-driver-browser 0.1.0-dev`. |
+| 3. Read a page by hand | `echo '{"source":"https://example.com/"}' \| ./target/release/tided-driver-browser` | The text of the page. The trace shows 1 `connected` record, for `example.com`, and 11 `unrequested`. |
+| 3. A refusal | `echo '{"source":"http://192.168.1.1/"}' \| ./target/release/tided-driver-browser` | `failed_config` / `blocked_host`, as printed in the quick start. |
+| 4. Through the keeper | `tided fetch https://example.com/ -driver browser -json` with `TIDED_DRIVER_BROWSER` set to the build | `outcome` `fetched`, `status` 200, `driver` `browser`, `next` `done`. |
+| 5. A kept module | `tided sync -once`, `tided read prices`, then `tided sync -once -force` | `demo/prices: fetched, changed`; the stored text in the keeper's envelope; `demo/prices: fetched, same`. |
+| 6. The gate | `TIDED_BIN=<keeper> sh hack/ci.sh` | `==> [ci] GREEN`: 41 unit tests passed, `m0_check: 31 cases, 0 failed`, `m0_keeper: PASS`, the Linux type-check passed, the M1 and M2 skeletons stayed red, every commit signed off. |
+
+Not walked: `cargo install --path . --locked` from the clone (it was run from the working tree
+into a scratch root, and the keeper then found the driver on `PATH`); any system but this one;
+a walk by a second person.
 
 ## Verdict
 
