@@ -6,8 +6,9 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
 ## By design
 
 - **It works around no refusal.** A site that answers 403, 429 or a challenge page gets that
-  answer reported. The driver changes no fingerprint, solves no challenge, retries nothing and
-  does not pretend to be a person.
+  answer reported. The driver names itself on every request with TIDED's user agent,
+  `TIDED/0.1 (+https://tided.io/bot)`, disguises nothing about the browser, solves no challenge,
+  retries nothing and does not pretend to be a person.
 - **It reads one address per run.** It follows no links, fills no forms, clicks nothing and
   keeps no cookies or storage from one run to the next. A page behind a login is read as a
   visitor sees it.
