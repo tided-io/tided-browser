@@ -13,4 +13,5 @@ This repository follows Conventional Commits and authoritative milestone trackin
 - **A supervisor:** the browser runs under a second copy of the driver that ends it and removes its profile when the driver ends for any reason, a kill included.
 - **A run trace:** one `tided.browser-trace/v1` line on standard error with the browser version, how the page settled, which reader produced the text, and every connection the browser asked for.
 - **Gates:** `hack/acceptance/m0.sh` (31 cases with a real browser on a loopback site) and `hack/acceptance/m0_keeper.sh` (the same driver under a TIDED keeper), run by `sh hack/ci.sh`.
+- **README modules:** the README's header, navigation, cards, section banners, flow diagram, table and callout are self-hosted SVG modules in `brand/readme/`, rendered from `brand/readme/spec.json` with markframe. Its sentences, commands and links stay plain Markdown.
 - **A review record:** `docs/design/m0-review.md` holds the independent review of the first build (one blocker, five major and two minor findings), the change made for each, and the unit test or gate case that holds it.
