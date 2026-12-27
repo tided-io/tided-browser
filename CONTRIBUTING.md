@@ -44,6 +44,7 @@ browser version, and reports anything skipped as `Not run (why)`.
 5. **A guard change comes with its case:** a change to `src/guard.rs`, `src/proxy.rs` or the judging of requests in `src/session.rs` adds or changes a case in `hack/acceptance/m0_check.py` that fails without it.
 6. **Clean-room rule:** Public sources with URLs, or measurements made here. Name no partner, sponsor or employer; refer to collaborators by handle.
 7. **Brand rule:** Write **TIDED** in prose; lowercase `tided` is for commands, file names, repository slugs and `tided.io`.
+8. **README modules:** The README's header and framed modules are rendered from `brand/readme/spec.json`. Change the spec and render again as [brand/README.md](brand/README.md) describes; the blocks between `markframe` comment markers are the renderer's.
 
 ## What will not be merged
 
