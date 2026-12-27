@@ -431,6 +431,19 @@ def _():
     eq(hits()["paths"].get("/static.html", 0), before, "requests that reached the site")
 
 
+USER_AGENT = "TIDED/0.1 (+https://tided.io/bot)"
+
+
+@case("every request a site saw named TIDED as the client")
+def _():
+    a = run({"source": "/whoami.html"})
+    fetched(a)
+    eq(a.text(), "document: %s\nscript: %s\nrequest: %s\n" % (USER_AGENT, USER_AGENT, USER_AGENT), "text")
+    only_the_site_was_reached(a)
+    # The page above, and every page the cases before it read.
+    eq(sorted(hits()["agents"]), [USER_AGENT], "user agents the site saw")
+
+
 def browsers():
     """The processes of browsers this gate's driver started: they carry the gate's directory."""
     out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout

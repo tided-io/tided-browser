@@ -4,10 +4,13 @@
 It serves pages a browser has to run to read, pages that refuse, and addresses that send a
 reader somewhere it must not go. A second listener, the canary, counts every connection made to
 it: the gates use it to show that a connection the driver refused was never made.
+The site also keeps the user agent of every request it serves, so a gate can show which client a
+page saw.
 
 usage: site.py STATE_FILE
 The ports are chosen by the system and written to STATE_FILE as JSON once both listeners are up.
 """
+import html
 import http.server
 import json
 import socket
@@ -15,6 +18,7 @@ import sys
 import threading
 
 HITS = {}
+AGENTS = {}
 CANARY = {"connections": 0}
 LOCK = threading.Lock()
 PORTS = {}
@@ -50,6 +54,19 @@ APP_JS = """fetch('/api/items.json').then(r => r.json()).then(d => {
   root.innerHTML = '<h1>' + d.title + '</h1><ul>' +
     d.items.map(i => '<li>' + i.name + ': ' + i.price + '</li>').join('') + '</ul>';
 });
+"""
+
+# The user agent of the document request, the one a script reads, and the one a request the page
+# makes carries.
+WHOAMI = """<!DOCTYPE html>
+<html><head><title>Who is asking</title></head>
+<body><p>document: %s</p><p id="script">waiting</p><p id="request">waiting</p>
+<script>
+document.getElementById('script').textContent = 'script: ' + navigator.userAgent;
+fetch('/whoami.txt').then(r => r.text()).then(t => {
+  document.getElementById('request').textContent = 'request: ' + t;
+});
+</script></body></html>
 """
 
 ITEMS = {"title": "Harbour prices", "items": [{"name": "Mooring", "price": 12}, {"name": "Slipway", "price": 7}]}
@@ -249,13 +266,19 @@ class Site(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/__hits":
             with LOCK:
-                state = {"paths": dict(HITS), "canary_connections": CANARY["connections"]}
+                state = {"paths": dict(HITS), "agents": dict(AGENTS), "canary_connections": CANARY["connections"]}
             return self.send(200, "application/json", json.dumps(state))
+        agent = self.headers.get("User-Agent", "")
         with LOCK:
             HITS[path] = HITS.get(path, 0) + 1
+            AGENTS[agent] = AGENTS.get(agent, 0) + 1
         if path in PAGES:
             ctype, body = PAGES[path]
             return self.send(200, ctype, body)
+        if path == "/whoami.html":
+            return self.send(200, "text/html", WHOAMI % html.escape(agent))
+        if path == "/whoami.txt":
+            return self.send(200, "text/plain", agent)
         if path == "/worker.js":
             return self.send(200, "text/javascript", WORKER_JS % {"canary": PORTS["canary"]})
         if path == "/escape.html":
