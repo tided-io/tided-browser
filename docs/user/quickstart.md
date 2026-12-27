@@ -55,9 +55,9 @@ No browser was started for it.
 
 ## 4. Read a page through the keeper
 
-Use a keeper built from `main` of [`tided-io/tided`](https://github.com/tided-io/tided). Its
-`robots.txt` check and pacing in front of a driver, and the typed result below, are newer than
-the `v0.1.0-rc.1` release the Homebrew formula builds.
+Use a keeper at `v0.1.0-rc.2` or later ([`tided-io/tided`](https://github.com/tided-io/tided);
+`brew install tided-io/tided/tided`). Its `robots.txt` check and pacing in front of a driver, and
+the typed result below, arrived in that release.
 
 Put the driver where the keeper finds it. Either install it on `PATH`:
 
