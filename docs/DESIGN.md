@@ -44,7 +44,8 @@ behind it chosen by measurement and replaceable without changing what TIDED stor
 
 Boundaries. This repository writes no engine. The driver reads one address per run, follows no
 links, fills no forms, keeps no session between runs, and adds no way around a refusal: it
-changes no fingerprint, solves no challenge and retries nothing.
+names itself as TIDED on every request (§5.4), disguises nothing about the browser, solves no
+challenge and retries nothing.
 
 ## 2. Core constraint
 
@@ -84,6 +85,7 @@ names the check that shows it). They are the reason the design differs from its 
 | F7 | The engine reports a document's type as the server sent it. | An RSS document served as `application/xml` is reported as `application/rss+xml`. (Gate case "a document that is not HTML is read as the server sent it".) | The answer carries the engine's type for a document that is not HTML; callers match on the family. |
 | F8 | A request that is held is the first the network hears of an address. | When a page sends the frame to another address, the engine asks the proxy for a connection to it before the request is held. (Gate case "a page that sends the frame to an address that does not load is a failure, never content": the proxy's record for `10.255.255.1` is `unrequested`.) | Nothing changed: the proxy refuses a host no held request approved, which is the rule of F3. |
 | F9 | The engine lays out any tree a script builds. | Through the driver a tree of 1,500 nested elements is read and one of 1,800 crashes the page. Chrome alone, with no reader, does not finish a tree of 2,000. (A loopback page that nests `div` elements.) | The reader walks 1,000 levels and says the text was cut (§5.5). A page the engine cannot lay out is `render_failed`. |
+| F10 | A browser fetch is the keeper's client. | The first build sent the engine's own user agent. A loopback page that echoes the header saw `HeadlessChrome/159.0.0.0` on the document request, on a scripted request and in `navigator.userAgent`, while the keeper's `robots.txt` check before the driver starts is made as `TIDED`. (Measured 2026-12-26.) | The browser is started with the keeper's user agent, `TIDED/0.1 (+https://tided.io/bot)` (§5.4), so a site sees one client on every path. (Gate case "every request a site saw named TIDED as the client".) |
 
 Timing (verified, 7 runs per page, release build, loopback site): one fetch takes 0.96 s at the
 median for a static page and for a page built by script, 0.5 s of which is the quiet period.
@@ -256,6 +258,11 @@ every name but the proxy's as not found), QUIC off, WebRTC limited to proxied ro
 and CDP on file descriptors 3 and 4 (`--remote-debugging-pipe`). No debugging port is opened.
 The engine's own sandbox stays on: the driver never passes `--no-sandbox`.
 
+It is started with the keeper's user agent, `TIDED/0.1 (+https://tided.io/bot)` (`--user-agent`). The
+document request, the requests a page makes and `navigator.userAgent` carry it, so a site sees
+the client the keeper read `robots.txt` for, and a refusal it gives that client is the answer
+(F10).
+
 The driver starts the browser through a supervisor: the same binary run as
 `tided-driver-browser --supervise`. The supervisor puts the browser in its own process group
 and waits for one of two things: the browser exits, or the supervisor's standard input closes.
@@ -393,7 +400,7 @@ Machine: Apple M4 Max, macOS 26.7.3, Google Chrome 159.0.8154.113, rustc 1.101.0
 | Command | Establishes | Result |
 |---|---|---|
 | `cargo test --locked` | The guard's ranges, the proxy's refusals, the session against a scripted engine, shaping and limits, typed failures | 41 passed |
-| `sh hack/acceptance/m0.sh` | 31 cases with a real browser on a loopback site: reading, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
+| `sh hack/acceptance/m0.sh` | 32 cases with a real browser on a loopback site: reading, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
 | `TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` | A keeper built from `tided-io/tided` `main` finds the driver, types its refusals, stores and re-reads kept modules, and stores an unchanged page once | `m0_keeper: PASS` |
 | `sh hack/ci.sh` | All of the above with format, lints and the scrub | `GREEN` |
 
