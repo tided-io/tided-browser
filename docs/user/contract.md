@@ -57,9 +57,9 @@ sentence saying which part. The reasons:
 - `redirect_hosts`: the driver does not hold a fetch to a host list.
 - `reader`, `parsers`, `tools`: the driver returns the whole page and nothing derived from it.
 
-Every request of a fetch carries the keeper's user agent, `TIDED/0.1 (+https://tided.io/bot)`: the
-document request, the requests the page makes, and the value a script reads. A site sees the
-client the keeper read `robots.txt` for.
+The driver starts the browser with the keeper's user agent, `TIDED/0.1 (+https://tided.io/bot)`. The
+document request, the requests the page makes and the value a script reads carry it, so a site
+sees the client the keeper read `robots.txt` for.
 
 ## Answer
 
