@@ -399,7 +399,7 @@ Machine: Apple M4 Max, macOS 26.7.3, Google Chrome 159.0.8154.113, rustc 1.101.0
 
 | Command | Establishes | Result |
 |---|---|---|
-| `cargo test --locked` | The guard's ranges, the proxy's refusals, the session against a scripted engine, shaping and limits, typed failures | 41 passed |
+| `cargo test --locked` | The guard's ranges, the proxy's refusals, the session against a scripted engine, shaping and limits, typed failures, the user agent flag | 42 passed |
 | `sh hack/acceptance/m0.sh` | 32 cases with a real browser on a loopback site: reading, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
 | `TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` | A keeper built from `tided-io/tided` `main` finds the driver, types its refusals, stores and re-reads kept modules, and stores an unchanged page once | `m0_keeper: PASS` |
 | `sh hack/ci.sh` | All of the above with format, lints and the scrub | `GREEN` |
