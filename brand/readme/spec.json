@@ -1,0 +1,279 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grassclaw/markframe/main/spec.schema.json",
+  "extends": "../theme.json",
+  "hero": {
+    "wordmark": "TIDED BROWSER",
+    "eyebrow": "FETCH DRIVER FOR TIDED  ·  ONE PAGE, ONE BROWSER",
+    "mark": {
+      "svg_file": "../hammerhead-animated.svg",
+      "preserve_colors": true,
+      "full_bleed": true,
+      "tile_from": "#75446f",
+      "tile_to": "#351333",
+      "tile_border": "#8d5d88"
+    },
+    "headline": [
+      "Read one page.",
+      "Reach nothing private."
+    ],
+    "subtitle": "A real browser engine reads the page and gives back what a model reads, through a proxy the driver runs for that one fetch.",
+    "alt": "tided-browser — Read one page. Reach nothing private.",
+    "chips": [
+      {
+        "label": "Apache-2.0",
+        "accent": "teal"
+      },
+      {
+        "label": "Rust",
+        "accent": "cyan"
+      },
+      {
+        "label": "M0 · macOS + Chrome",
+        "accent": "blue"
+      }
+    ],
+    "schematic": {
+      "title": "ONE FETCH",
+      "left": {
+        "title": "IN",
+        "sub": "one JSON"
+      },
+      "center": {
+        "title": "DRIVER",
+        "sub1": "guard · proxy",
+        "sub2": "one browser"
+      },
+      "right": {
+        "title": "OUT",
+        "sub": "one JSON"
+      },
+      "status": "browser: gone  ·  profile: removed",
+      "status_accent": "teal",
+      "status_pulse": true
+    }
+  },
+  "nav": [
+    {
+      "label": "Quick Start",
+      "url": "#quick-start",
+      "accent": "cyan"
+    },
+    {
+      "label": "What Comes Back",
+      "url": "#what-comes-back",
+      "accent": "teal"
+    },
+    {
+      "label": "What It Will Not Do",
+      "url": "#what-it-will-not-do",
+      "accent": "coral"
+    },
+    {
+      "label": "Design",
+      "url": "./docs/DESIGN.md",
+      "accent": "blue"
+    },
+    {
+      "label": "Limits",
+      "url": "./docs/user/limitations.md",
+      "accent": "violet"
+    },
+    {
+      "label": "tided-io/tided",
+      "url": "https://github.com/tided-io/tided",
+      "accent": "amber"
+    }
+  ],
+  "cards": [
+    {
+      "slug": "quickstart",
+      "eyebrow": "FIRST PAGE",
+      "title": "Quick Start",
+      "url": "./docs/user/quickstart.md",
+      "accent": "cyan",
+      "lines": [
+        "Build the driver and read a first page,",
+        "by hand and through the keeper."
+      ],
+      "footer": "GUIDE  ·  build · read · keep current · check"
+    },
+    {
+      "slug": "contract",
+      "eyebrow": "REFERENCE",
+      "title": "Request and Answer",
+      "url": "./docs/user/contract.md",
+      "accent": "teal",
+      "lines": [
+        "The exact request fields, answer fields,",
+        "failure reasons and files."
+      ],
+      "footer": "CONTRACT  ·  fetch-worker · one JSON in, one out"
+    },
+    {
+      "slug": "design",
+      "eyebrow": "HOW IT WORKS",
+      "title": "Design",
+      "url": "./docs/DESIGN.md",
+      "accent": "blue",
+      "lines": [
+        "How it works inside, and what was measured,",
+        "with the review of the first build."
+      ],
+      "footer": "DESIGN  ·  guard · proxy · session · shape"
+    },
+    {
+      "slug": "security",
+      "eyebrow": "REPORT PRIVATELY",
+      "title": "Security",
+      "url": "./SECURITY.md",
+      "accent": "amber",
+      "lines": [
+        "What the driver enforces, what it does not,",
+        "and how to report a way past the guard."
+      ],
+      "footer": "POLICY  ·  one route out · fail closed"
+    }
+  ],
+  "blocks": {
+    "guard-flow": {
+      "type": "diagram",
+      "variant": "schematic",
+      "title": "ONE FETCH, IN ORDER",
+      "caption": "THE BROWSER'S ONLY ROUTE OUT IS A PROXY THE DRIVER RUNS FOR THAT ONE FETCH",
+      "nodes": [
+        {
+          "title": "KEEPER",
+          "sub1": "robots.txt · pacing",
+          "sub2": "one JSON request",
+          "accent": "amber",
+          "arrow_label": "STARTS"
+        },
+        {
+          "title": "DRIVER",
+          "sub1": "one headless browser",
+          "sub2": "holds each request",
+          "accent": "cyan",
+          "highlight": true,
+          "arrow_label": "ALL"
+        },
+        {
+          "title": "GUARD",
+          "sub1": "SOCKS5 on loopback",
+          "sub2": "approved hosts only",
+          "accent": "coral",
+          "arrow_label": "PUBLIC"
+        },
+        {
+          "title": "SITE",
+          "sub1": "public address",
+          "sub2": "status as given",
+          "accent": "teal"
+        }
+      ],
+      "status": "every connection through the guard · public addresses only",
+      "status_accent": "teal",
+      "status_pulse": true
+    },
+    "sec-quickstart": {
+      "type": "section",
+      "variant": "monograph",
+      "level": 2,
+      "anchor": "quick-start",
+      "index": "01",
+      "eyebrow": "BUILD · READ BY HAND · READ THROUGH THE KEEPER",
+      "title": "Quick Start",
+      "meta": "CARGO BUILD --RELEASE",
+      "accent": "cyan"
+    },
+    "sec-returns": {
+      "type": "section",
+      "variant": "monograph",
+      "level": 2,
+      "anchor": "what-comes-back",
+      "index": "02",
+      "eyebrow": "TEXT · PACKAGE · THE SITE'S OWN STATUS",
+      "title": "What Comes Back",
+      "meta": "DOCS/USER/CONTRACT.MD",
+      "accent": "teal"
+    },
+    "returns-table": {
+      "type": "table",
+      "variant": "booktabs",
+      "copy_fallback": true,
+      "caption": "TABLE 1 — WHAT ONE FETCH GIVES BACK, BY WHAT WAS ASKED FOR",
+      "columns": [
+        {
+          "label": "You ask for",
+          "style": "bold"
+        },
+        {
+          "label": "You get",
+          "style": "sans"
+        }
+      ],
+      "rows": [
+        [
+          "nothing special",
+          {
+            "text": "index: the page as text",
+            "sub": "headings as # lines, list items as - lines, table rows one line each"
+          }
+        ],
+        [
+          "capture = \"package\"",
+          {
+            "text": "a manifest plus text, rendered HTML, links, outline and JSON",
+            "sub": "text.txt · raw.html · links.txt · outline.txt · data-NN.json"
+          }
+        ],
+        [
+          "a page the site refuses",
+          {
+            "text": "the site's status (403, 404, 429 …) and no content",
+            "sub": "the keeper says what to do next"
+          }
+        ],
+        [
+          "a page that leads somewhere private",
+          {
+            "text": "redirect_refused",
+            "sub": "nothing was connected"
+          }
+        ]
+      ]
+    },
+    "sec-limits": {
+      "type": "section",
+      "variant": "monograph",
+      "level": 2,
+      "anchor": "what-it-will-not-do",
+      "index": "03",
+      "eyebrow": "BY DESIGN",
+      "title": "What It Will Not Do",
+      "meta": "DOCS/USER/LIMITATIONS.MD",
+      "accent": "coral"
+    },
+    "no-workaround": {
+      "type": "callout",
+      "variant": "rule",
+      "kind": "important",
+      "title": "It works around no refusal",
+      "lines": "A site that answers 403, 429 or a challenge page gets that answer reported. The driver does not pretend to be a person.",
+      "cta": "ALL LIMITS ↗",
+      "url": "./docs/user/limitations.md"
+    },
+    "sec-documents": {
+      "type": "section",
+      "variant": "monograph",
+      "level": 2,
+      "anchor": "documents",
+      "index": "04",
+      "eyebrow": "USER DOCS · DESIGN · PHASES · CONTRIBUTING",
+      "title": "Documents",
+      "meta": "APACHE-2.0 · SH HACK/CI.SH",
+      "accent": "violet"
+    }
+  },
+  "attribution": "footer",
+  "divider": true
+}

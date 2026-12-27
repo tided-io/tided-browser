@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="332" viewBox="0 0 860 332" fill="none">
+  <rect x="0.5" y="0.5" width="859" height="331" rx="10" fill="#ffffff" stroke="#e3e4e8" stroke-opacity="0.55"/>
+  <g transform="translate(20, 16)">
+    <line x1="0" y1="0.75" x2="820" y2="0.75" stroke="#1b1523" stroke-opacity="0.72" stroke-width="1.5"/>
+    <rect x="0" y="0" width="32" height="2" fill="#b33505"/>
+    <text x="0.0" y="24" text-anchor="start" fill="#635e6b" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.0">YOU ASK FOR</text>
+    <text x="352.0" y="24" text-anchor="start" fill="#635e6b" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.0">YOU GET</text>
+    <line x1="0" y1="35.5" x2="820" y2="35.5" stroke="#c4c6cc" stroke-width="1"/>
+    <text x="0.0" y="70" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">nothing special</text>
+    <text x="352.0" y="60" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400">index: the page as text</text>
+    <text x="352.0" y="79" text-anchor="start" fill="#635e6b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">headings as # lines, list items as - lines, table rows one line each</text>
+    <line x1="0" y1="94.5" x2="820" y2="94.5" stroke="#e3e4e8" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="0.0" y="128" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">capture = &quot;package&quot;</text>
+    <text x="352.0" y="118" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400">a manifest plus text, rendered HTML, links, outline and JSON</text>
+    <text x="352.0" y="137" text-anchor="start" fill="#635e6b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">text.txt · raw.html · links.txt · outline.txt · data-NN.json</text>
+    <line x1="0" y1="152.5" x2="820" y2="152.5" stroke="#e3e4e8" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="0.0" y="186" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">a page the site refuses</text>
+    <text x="352.0" y="176" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400">the site's status (403, 404, 429 …) and no content</text>
+    <text x="352.0" y="195" text-anchor="start" fill="#635e6b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">the keeper says what to do next</text>
+    <line x1="0" y1="210.5" x2="820" y2="210.5" stroke="#e3e4e8" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="0.0" y="244" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">a page that leads somewhere private</text>
+    <text x="352.0" y="234" text-anchor="start" fill="#1b1523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400">redirect_refused</text>
+    <text x="352.0" y="253" text-anchor="start" fill="#635e6b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">nothing was connected</text>
+    <line x1="0" y1="268.75" x2="820" y2="268.75" stroke="#1b1523" stroke-opacity="0.72" stroke-width="1.5"/>
+    <text x="0" y="290" fill="#635e6b" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10" letter-spacing="0.4">TABLE 1 — WHAT ONE FETCH GIVES BACK, BY WHAT WAS ASKED FOR</text>
+  </g>
+</svg>
