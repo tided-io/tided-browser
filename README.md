@@ -135,7 +135,8 @@ Two reads of an unchanged page give the same bytes, so the keeper stores one ver
 </p>
 <!-- markframe:block:no-workaround:end -->
 
-It changes no fingerprint, solves no challenge, retries nothing and sends no credentials. It
+It names itself to every site as `TIDED/0.1 (+https://tided.io/bot)`, disguises nothing about the
+browser, solves no challenge, retries nothing and sends no credentials. It
 takes no screenshots (`tided-driver-cdp` and `tided-driver-playwright` in
 [`tided-plugins`](https://github.com/tided-io/tided-plugins) do). It reads one address per run.
 [docs/user/limitations.md](docs/user/limitations.md) has the full list.
