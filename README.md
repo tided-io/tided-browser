@@ -66,8 +66,8 @@ echo '{"source":"https://example.com/"}' | ./target/release/tided-driver-browser
 
 That prints the text of the page. With a TIDED keeper, name the driver and let the keeper do
 the rest (it reads `robots.txt` and paces the site before it starts any driver). Use a keeper
-built from `main` of [`tided-io/tided`](https://github.com/tided-io/tided): that check in front
-of a driver is newer than the `v0.1.0-rc.1` release the Homebrew formula builds.
+at `v0.1.0-rc.2` or later ([`tided-io/tided`](https://github.com/tided-io/tided)): the first
+release candidate starts an external driver without that check.
 
 ```sh
 cargo install --path . --locked          # puts tided-driver-browser on PATH
