@@ -327,9 +327,15 @@ fn high_pipe() -> io::Result<(RawFd, RawFd)> {
     Ok((high[0], high[1]))
 }
 
-/// The flags the browser is started with. None changes what a page is served; they turn off the
-/// browser's own background traffic and first-run behaviour, leave images unloaded, and send
-/// every connection, loopback included, through the guard proxy.
+/// The user agent every request of a fetch carries. It is the keeper's own: the keeper reads
+/// `robots.txt` and paces the site as this client before it starts the driver, and
+/// <https://tided.io/bot> tells a site's owner what it is.
+pub const USER_AGENT: &str = "TIDED/0.1 (+https://tided.io/bot)";
+
+/// The flags the browser is started with. One names the client: every request carries
+/// [`USER_AGENT`]. The others turn off the browser's own background traffic and first-run
+/// behaviour, leave images unloaded, and send every connection, loopback included, through
+/// the guard proxy.
 pub fn flags(profile: &Path, proxy_port: u16) -> Vec<String> {
     let mut flags: Vec<String> = [
         "--headless=new",
@@ -361,6 +367,7 @@ pub fn flags(profile: &Path, proxy_port: u16) -> Vec<String> {
     .map(|s| s.to_string())
     .collect();
     flags.push(format!("--proxy-server=socks5://127.0.0.1:{proxy_port}"));
+    flags.push(format!("--user-agent={USER_AGENT}"));
     flags.push(format!("--user-data-dir={}", profile.display()));
     flags.push("about:blank".into());
     flags
@@ -507,6 +514,16 @@ mod tests {
         assert!(!flags
             .iter()
             .any(|f| f.starts_with("--remote-debugging-port") || f == "--no-sandbox"));
+    }
+
+    #[test]
+    fn the_browser_is_started_as_the_keepers_client() {
+        let flags = flags(Path::new("/tmp/p"), 4123);
+        let named: Vec<&String> = flags
+            .iter()
+            .filter(|f| f.starts_with("--user-agent"))
+            .collect();
+        assert_eq!(named, ["--user-agent=TIDED/0.1 (+https://tided.io/bot)"]);
     }
 
     #[test]
