@@ -423,6 +423,13 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        # A browser that is ended while it has a request out resets the connection. That is no
+        # fault of the site, and is kept out of a gate's output.
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
 
 def canary(sock):
     while True:
