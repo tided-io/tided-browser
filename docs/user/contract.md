@@ -160,8 +160,9 @@ One JSON line on standard error per fetch:
 | `dials` | Each of them, at most 40 shown: `connected`, `unrequested` (no request of the page named the host), `blocked` (the address guard refused it), `no_address`, `unreachable`, `unsupported`. |
 | `elapsed_ms` | The time the fetch took. |
 
-A fetch that failed leaves the browser, the reader and the counts empty; the proxy's record and
-the time are still there.
+A fetch that failed after the browser started keeps what the run saw: the browser, the counts,
+and how the wait went when the page got that far. The proxy's record and the time are there as
+well. A request that is refused before a browser starts writes no trace.
 
 The keeper reads standard error only when a driver crashes. The trace is for you, when you run
 the driver by hand to see why a page read the way it did.
