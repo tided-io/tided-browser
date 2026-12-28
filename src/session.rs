@@ -49,7 +49,7 @@ pub struct Captured {
     pub truncated: bool,
 }
 
-/// What was collected from a page that loaded.
+/// What was collected from a page that loaded, and what the run saw of one that was not read.
 #[derive(Debug, Default)]
 pub struct Page {
     pub final_url: String,
@@ -520,8 +520,15 @@ const EXTRACT: &str = include_str!("extract.js");
 /// within the same limit. It applies none of the script's own rules, and the trace says it ran.
 const FALLBACK: &str = "(() => { const t = document.body ? document.body.innerText : ''; const c = t.length > __MAX__ ? t.slice(0, __MAX__ - 1) : t; return JSON.stringify({title: '', text: c.toWellFormed ? c.toWellFormed() : c, truncated: t.length > __MAX__, links: [], html_bytes: 0}); })()";
 
-/// Reads one page. `cdp` is connected to a browser that has no page of ours yet.
-pub fn read(cdp: &mut Cdp, opts: &Options, deadline: Instant) -> Result<Page, Failure> {
+/// Reads one page into `page`. `cdp` is connected to a browser that has no page of ours yet.
+/// When the page is not read, `page` still holds what the run saw of it: the browser, how the
+/// wait went, and the requests that were made, skipped and refused.
+pub fn read(
+    cdp: &mut Cdp,
+    opts: &Options,
+    deadline: Instant,
+    page: &mut Page,
+) -> Result<(), Failure> {
     let net = Net {
         frame: String::new(),
         in_flight: HashSet::new(),
@@ -552,8 +559,15 @@ pub fn read(cdp: &mut Cdp, opts: &Options, deadline: Instant) -> Result<Page, Fa
         net,
         deadline,
     };
-    let mut page = Page::default();
+    let read = collect(&mut run, opts, page);
+    page.requests = run.net.requests;
+    page.skipped = run.net.skipped;
+    page.refused = std::mem::take(&mut run.net.refused);
+    read
+}
 
+/// Opens the page, waits for it and collects what a reader needs from it.
+fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure> {
     if let Ok(version) = run.call_on("", "Browser.getVersion", json!({})) {
         page.product = version["product"].as_str().unwrap_or("").to_string();
     }
@@ -808,10 +822,6 @@ pub fn read(cdp: &mut Cdp, opts: &Options, deadline: Instant) -> Result<Page, Fa
         )));
     }
 
-    page.requests = run.net.requests;
-    page.skipped = run.net.skipped;
-    page.refused = std::mem::take(&mut run.net.refused);
-
     let _ = run
         .cdp
         .send("Target.closeTarget", json!({ "targetId": target_id }), "");
@@ -822,7 +832,7 @@ pub fn read(cdp: &mut Cdp, opts: &Options, deadline: Instant) -> Result<Page, Fa
             "",
         );
     }
-    Ok(page)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1038,6 +1048,12 @@ pub mod tests {
         Instant::now() + Duration::from_secs(20)
     }
 
+    /// Reads a page and hands back the page alone, as most tests want it.
+    fn read(cdp: &mut Cdp, opts: &Options, deadline: Instant) -> Result<Page, Failure> {
+        let mut page = Page::default();
+        super::read(cdp, opts, deadline, &mut page).map(|()| page)
+    }
+
     fn sent_with<'a>(sent: &'a [Value], method: &str) -> Vec<&'a Value> {
         sent.iter().filter(|c| c["method"] == method).collect()
     }
@@ -1189,7 +1205,14 @@ pub mod tests {
             };
             let (script, sent) = Script::new(browser(served));
             let mut cdp = Cdp::new(Box::new(script));
-            match read(&mut cdp, &options("http://example.org/gone"), deadline()) {
+            let mut page = Page::default();
+            let got = super::read(
+                &mut cdp,
+                &options("http://example.org/gone"),
+                deadline(),
+                &mut page,
+            );
+            match got {
                 Err(Failure::Status {
                     status: got,
                     url,
@@ -1204,6 +1227,12 @@ pub mod tests {
                 sent_with(&sent.lock().unwrap(), "Runtime.evaluate").is_empty(),
                 "the refused page was read"
             );
+            // What the run saw is kept for the trace, though nothing was read from the page.
+            assert_eq!(
+                (page.product.as_str(), page.settled, page.requests),
+                ("Scripted/1.0", "quiet", 1)
+            );
+            assert!(page.text.is_empty());
         }
     }
 

@@ -374,21 +374,25 @@ fn run(req: &Request) -> Response {
         approve: Box::new(proxy.approver()),
     };
     let mut cdp = cdp::Cdp::new(Box::new(transport));
-    let read = session::read(&mut cdp, &opts, deadline);
+    let mut page = session::Page::default();
+    let read = session::read(&mut cdp, &opts, deadline, &mut page);
     let _ = cdp.send("Browser.close", serde_json::json!({}), "");
     browser.finish();
 
-    let mut trace = Trace::default();
+    // The trace says what the run saw whether or not the page was read.
+    let mut trace = Trace {
+        browser: page.product.clone(),
+        settled: page.settled,
+        selector: page.selector,
+        reader: page.reader,
+        requests: page.requests,
+        skipped: page.skipped,
+        refused: page.refused.clone(),
+        ..Trace::default()
+    };
     let response = match read {
         Err(failed) => failure(failed, &proxy, requested),
-        Ok(page) => {
-            trace.browser = page.product.clone();
-            trace.settled = page.settled;
-            trace.selector = page.selector;
-            trace.reader = page.reader;
-            trace.requests = page.requests;
-            trace.skipped = page.skipped;
-            trace.refused = page.refused.clone();
+        Ok(()) => {
             // The proxy is the guard. A page that arrived without a connection through it came
             // some other way, and is not handed on.
             if !proxy.connected_to(parsed.host_str().unwrap_or_default()) {
