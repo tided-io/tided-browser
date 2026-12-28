@@ -116,7 +116,7 @@ Options a module can add:
 |---|---|
 | `capture = "package"` | Stores the text, the rendered HTML, the links, the outline and the JSON the page loaded ([contract.md](contract.md)). |
 | `render_wait = "8s"` | The one limit of the driver's wait after the page loads, 60 s at most. When absent the driver waits 3 s for a page that does not go quiet and up to 10 s for one that has put work off with a timer ([contract.md](contract.md#the-wait)). |
-| `wait_selector = "#results"` | The driver also waits for this element, up to the same limit. |
+| `wait_selector = "#results"` | The driver waits for this element. When the wait ends without it the fetch fails as `timeout`, and the keeper reports it with `retry` as the next step. |
 | `shape = "raw"` | Stores the rendered HTML in place of the text. |
 
 ## 6. Check your build
