@@ -6,7 +6,8 @@ the structure and the data of that page. It is for people who run
 [TIDED](https://github.com/tided-io/tided) and need pages a plain HTTP request does not answer,
 and for people who review how TIDED reaches the web.
 
-Design state: version 0.3, 2026-12-26, after the independent review recorded in §3. Sections 4
+Design state: version 0.4, 2026-12-27. Version 0.3 followed the independent review recorded in
+§3; version 0.4 changes the wait after a page has loaded (§3, F11 and F12; §5.5). Sections 4
 and 5 describe the code at M0 and are checked by the gates in §9. Every measurement was taken on the machine named in §9. Statements about
 engines other than Chrome are proposals until the bench of M1 has run, and are marked as such.
 Claims are labelled verified (with the command), reported (with the source) or inferred (with the
@@ -123,6 +124,14 @@ not written the code and was given none of the author's conclusions.
 The review also corrected F2, which in version 0.2 said the engine does not exit when its pipe
 closes.
 
+Findings from reading pages that put their content off (verified on the machine in §9,
+2026-12-27; §9 has the commands).
+
+| # | Assumption | What was measured | Revision |
+|---|---|---|---|
+| F11 | A page whose network has been quiet for 500 ms has shown what it has. | A page shows a heading and sets a timer for 4.2 s, and the timer's callback asks for the body. The driver answered after 1.02 s at the median with the heading alone, and the site was never asked for the body (5 runs). Naming a wait of 8 s changed nothing (1.00 s, 2 runs): the wait is a limit, and the quiet network ended it after 0.5 s. | The driver counts the one-shot timers a page sets while it starts, and a page with one still to run is not quiet (§5.5). Gate case "a page that loads its body from a timer is read with the body, with no wait named". |
+| F12 | A request ends when its answer has arrived. | The engine reports no end for a `fetch` whose body the page does not read. A page that makes one such request never went quiet and was read when the wait ran out, 3.03 s after it loaded. The same page was quiet after 0.54 s when it read the body, after 0.55 s when the answer was empty, and after 0.53 s when it asked with `XMLHttpRequest` (one run each, the `waited_ms` of the trace). | A request that a timer started is waited for until it is answered, not until it ends (§5.5). The rule for quiet is as it was: a page with such a request is read when the wait runs out. |
+
 ## 4. Architecture
 
 ```
@@ -148,8 +157,9 @@ One fetch, in order:
    two pipes.
 5. The session holds every request of the page. Each is let through (its host is approved
    first), skipped (images, media, fonts) or refused (anything the guard refuses).
-6. The session waits for the load event and for the network to be quiet. It checks that a
-   server answered for the document the frame shows, then reads the page in an isolated world.
+6. The session waits for the load event, then for the page to be quiet: its network, and the
+   timers it set while it started (§5.5). It checks that a server answered for the document the
+   frame shows, then reads the page in an isolated world.
 7. The driver closes the browser and checks the proxy's record: a page counts as read only when
    the proxy connected to the requested host for it.
 8. Shape builds the files within the byte limit, and the driver writes the answer.
@@ -162,7 +172,7 @@ One fetch, in order:
 | The only route out of the browser | `src/proxy.rs` |
 | Finding, starting and ending the browser | `src/browser.rs` |
 | CDP messages | `src/cdp.rs` |
-| One navigation: hold, judge, settle, read | `src/session.rs`, `src/extract.js` |
+| One navigation: hold, judge, settle, read | `src/session.rs`, `src/timers.js`, `src/extract.js` |
 | Files and byte limits | `src/shape.rs` |
 | Validation, typed failures, deadline, signals, the one answer | `src/main.rs` |
 
@@ -174,7 +184,8 @@ The request and the answer are the keeper's `fetch-worker` contract; the referen
 driver's use of it is [docs/user/contract.md](user/contract.md).
 
 Read from the request: `source`, `shape` (`page`, `raw`, `json`), `max_bytes` (8 MiB when
-absent), `render_wait_ms` (the longest wait for quiet after load: 3 s when absent, at most 60 s),
+absent), `render_wait_ms` (the one limit of the wait after load, at most 60 s; when it is absent
+the limits are those of §5.5),
 `wait_selector` (or `TIDED_WAIT_SELECTOR`), `capture` (`snapshot`, `package`), `keep_raw`,
 `browser_path`, `driver`. Fields that have no meaning for one rendered page are passed over.
 
@@ -203,7 +214,8 @@ A failure carries no files. The engine's error identifiers (`net::ERR_…`) are 
 reasons by a closed table in `src/main.rs`; one that is not in the table is `unclassified`.
 
 The trace on standard error is one JSON line, `tided.browser-trace/v1`: the browser's version,
-how the page settled, which reader produced the text, counts of requests let through, skipped
+how the wait ended and how long it was, what became of the work the page had put off with a
+timer, which reader produced the text, counts of requests let through, skipped
 and refused, and the proxy's record of each connection asked for. The keeper reads standard error only when a driver crashes,
 so the trace is for the person running the driver by hand and for the gate. Facts that change
 from run to run stay there and out of the stored files.
@@ -277,7 +289,12 @@ the profile on disk, child processes of an engine that is slower to notice, and 
 does not exit at all.
 
 The deadline is 75 s plus the wait the request names. The keeper ends a driver at 90 s plus
-that wait, so the driver's typed `timeout` answer comes first.
+that wait, so the driver's typed `timeout` answer comes first. (Verified with keeper
+`v0.1.0-rc.2` and a stand-in driver that never answers: the keeper ended it after 90.3 s with no
+wait named, and after 98.3 s with a wait of 8 s.) The longer limit a page's timers can bring
+(§5.5) adds nothing to the deadline. A request that names no wait has the keeper's 90 s whatever
+the page does, so there is no room to add, and none is needed: 30 s to load and 10 s of wait
+leave the reading its time inside the 78 s.
 
 ### 5.5 Session
 
@@ -294,10 +311,74 @@ Every request pauses at `Fetch.requestPaused` and is judged:
 - Anything else, and any address the guard refuses: failed as unreachable. When the refused
   request is the top frame's document, the fetch ends as `redirect_refused`.
 
-The page is settled when the load event has fired and no request has been in flight for 500 ms,
-or when the wait runs out, whichever comes first. A `wait_selector` is then looked for until the
-same limit. How the page settled (`quiet`, `settle_time`, `load_timeout`) and whether the
-selector was found are in the trace.
+After the load event the driver waits for the page to be done, and reads it then. A page is
+quiet when no request is in flight, no network event has come for 500 ms, no timer the driver
+counts is still to run and none has run in the last 500 ms. The wait ends when the page is
+quiet, or at one of two limits:
+
+| Limit | When no wait is named | It ends the wait of |
+|---|---|---|
+| `settle` | 3 s | a page that does not go quiet |
+| `deferred` | 10 s | a page that has put work off: a counted timer is still to run, or a request that began as one ran has no answer yet |
+
+A `render_wait_ms` in the request is both limits at once: the one wait the caller asked for. A
+`wait_selector` is looked for every 100 ms until the wait ends, and a page is not quiet before
+it is found.
+
+**The timers a page set.** A page that shows a heading and asks for its body four seconds later
+has a quiet network in between, and nothing in the network tells it from a page that is done
+(F11). The timer does. Before any script of the page runs, the driver puts a script of its own
+in the page: `src/timers.js`, with `Page.addScriptToEvaluateOnNewDocument`, in the page's own
+world, since that is where a page sets its timers. In the top frame it wraps `setTimeout`,
+`clearTimeout` and `clearInterval` and keeps a count, which the driver reads every 100 ms.
+Nothing about it is hidden. The count is at `window.tidedTimers` for the page to read, the
+wrappers are ordinary functions whose source a page can print, and a timer runs when and as it
+would without them.
+
+A one-shot timer is counted when its handler is a function, its delay is from 500 ms to 5 s,
+and one of these holds:
+
+- It was set while the page started: before the page's network first went quiet, or in the
+  first `settle` of a page whose network never did. The driver closes the count to such timers
+  at that moment.
+- The callback of a counted timer set it, one level down at most, and the delays down the chain
+  add up to no more than 5 s.
+
+A timer of less than 500 ms runs inside the quiet period that follows whatever set it. One of
+more than 5 s is beyond what a read waits for. `setInterval` is never counted.
+
+The bounds are what keeps a page from holding the driver. Of a line of timers that each set the
+next, the first two are counted and no more. A loop that sets its next timer from a promise is
+outside the callback that started it when it does so, and would count as a first timer every
+time round (inferred from how the language runs promise jobs; not measured); closing the count
+ends that. The last counted timer therefore runs within 8 s of the load event: set in the first
+3 s, with 5 s of delay.
+
+**What a timer started.** A request that begins as a counted timer runs is taken for the
+timer's work: one that began after the look before the one that saw the timer had run, or in
+the 500 ms that follow. The time is all the driver has to go by, so another request of the
+page's that begins then is taken for it too. Such a request is waited for until it is answered.
+Its end is not waited for, because the engine reports none for a request whose body the page
+does not read (F12). When that work is done, a page that still does not go quiet has 2 s more
+and is then read. That is the 10 s: 8 s for the last timer, 2 s for what it starts.
+
+A look the page does not answer within 1 s changes nothing that was known, so a page too busy
+to answer is read as it was before there was a count. A document that answered 400 or above, or
+that no server answered, is not asked for its count: its answer stands whatever its scripts
+would do next.
+
+When the frame goes to another document the wait starts again for it, so a page that sends its
+frame on from a timer is followed like one that does so at once. The timers of the next document
+are counted as well, unless a document before it held the wait with its own: a fetch waits for
+the timers of one document, and reads the one after it when it is quiet. A page that loads
+itself again every two seconds would otherwise be waited for as often as it does.
+
+How the wait went is in the trace: how it ended (`quiet`, `settle_time`, `load_timeout`), how
+long it was, whether the selector was found, and what became of the work the page had put off
+(`done`, `unfinished`).
+
+The price is time on pages whose timers bring nothing a reader wants. §8 names the risk and §9
+has the measurements.
 
 Before anything is read, the document the top frame shows must have an answer from a server.
 Its status is the status of the fetch and its address is `final_url`; both come from the
@@ -390,6 +471,9 @@ this repository follows it and its keeper gate (§9) shows the two still agree.
 | Text in a page is read by a model as an instruction. | Reported: [DR-008](https://github.com/tided-io/tided/blob/main/docs/decisions/DR-008-untrusted-content-mcp-envelope.md). | The driver returns page text as data. The keeper frames it as untrusted content on every read. | None in this repository. |
 | An engine update changes behaviour the driver rests on. | Inferred: which requests are held, how a page settles and the three proxy flags are the engine's behaviour (§3). | Both gates run against the installed browser; the trace records the version. | A gate run per browser release. |
 | A site that sends an incomplete certificate chain fails. | Inferred, not run: the engine fetches the missing certificate from a host no request of the page named, which the proxy refuses. | The failure is typed (`tls_failure`). | A real case, and whether to approve such fetches. |
+| A page's timers make a read slower and bring nothing. | Verified on loopback pages (§9): a page with a clock that sets a timer every second, and a page that reports a visit two seconds in, are read seconds later than they were. | The bounds of §5.5. A `render_wait_ms` is one limit for both kinds of wait. The trace says what was waited for. | How often pages on the web set such timers, and what a read costs at the median over a page set: the bench of M1. |
+| A page reads or changes the count the driver keeps in it. | By design: the count is in plain sight at `window.tidedTimers`. | The driver reads two numbers from it and nothing else. A page that writes to it gains a wait of 10 s at most, which it could have by setting a timer. | None. |
+| A page behaves differently with its timers wrapped. | Inferred: the wrappers are not the engine's own functions and a page can tell. The gate case "the count of a page's timers holds to its bounds, and a counted timer runs as it would" shows ids, arguments, `this`, handlers given as text and clearing unchanged. | Nothing is disguised: a page that refuses a client with wrapped timers gives its answer to this one. | A page that checks its timer functions; none seen. |
 | A page sends the frame to another program's scheme (`mailto:`, an application's own). | Inferred: headless Chrome starts no other program. Not tested, because a test could start one. | A request the driver holds with a scheme other than `http` and `https` is failed (§5.5). Whether such a navigation is held at all is not verified. | A test in a container. |
 
 ## 9. Verification
@@ -421,6 +505,8 @@ Settled:
 - The browser's only route is the driver's proxy, and only approved hosts are reached.
 - CDP runs on pipes. No debugging port is opened.
 - One fetch is one browser and one profile, ended by a supervisor.
+- The timers a page sets are counted in plain sight and within fixed bounds: the count and the
+  functions that keep it are the page's to read.
 - No feature works around a refusal by a site.
 
 Open, with the phase that settles each:
