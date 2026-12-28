@@ -7,7 +7,8 @@ the structure and the data of that page. It is for people who run
 and for people who review how TIDED reaches the web.
 
 Design state: version 0.4, 2026-12-27. Version 0.3 followed the independent review recorded in
-§3; version 0.4 changes the wait after a page has loaded (§3, F11 and F12; §5.5). Sections 4
+§3; version 0.4 changes the wait after a page has loaded and what a selector that never appears
+answers (§3, F11 to F13; §5.5). Sections 4
 and 5 describe the code at M0 and are checked by the gates in §9. Every measurement was taken on the machine named in §9. Statements about
 engines other than Chrome are proposals until the bench of M1 has run, and are marked as such.
 Claims are labelled verified (with the command), reported (with the source) or inferred (with the
@@ -131,6 +132,7 @@ Findings from reading pages that put their content off (verified on the machine 
 |---|---|---|---|
 | F11 | A page whose network has been quiet for 500 ms has shown what it has. | A page shows a heading and sets a timer for 4.2 s, and the timer's callback asks for the body. The driver answered after 1.02 s at the median with the heading alone, and the site was never asked for the body (5 runs). Naming a wait of 8 s changed nothing (1.00 s, 2 runs): the wait is a limit, and the quiet network ended it after 0.5 s. | The driver counts the one-shot timers a page sets while it starts, and a page with one still to run is not quiet (§5.5). Gate case "a page that loads its body from a timer is read with the body, with no wait named". |
 | F12 | A request ends when its answer has arrived. | The engine reports no end for a `fetch` whose body the page does not read. A page that makes one such request never went quiet and was read when the wait ran out, 3.03 s after it loaded. The same page was quiet after 0.54 s when it read the body, after 0.55 s when the answer was empty, and after 0.53 s when it asked with `XMLHttpRequest` (one run each, the `waited_ms` of the trace). | A request that a timer started is waited for until it is answered, not until it ends (§5.5). The rule for quiet is as it was: a page with such a request is read when the wait runs out. |
+| F13 | A selector that was not found is a note for the trace. | With `wait_selector: "#never"` the driver answered the page as read after 3.5 s, with `missing` in a trace the keeper does not read, and keeper `v0.1.0-rc.2` reported the fetch as `fetched` with `done` as the next step (a one-shot fetch of a loopback page). The caller had said what makes the page ready, and was handed a page that was not. | A selector that is still missing when the wait ends is a failure, `timeout`; one the engine does not take is `invalid_request` (§5.1, §5.5). Gate case "a selector that never appears is a timeout, never a page"; the keeper gate checks what the keeper reports. |
 
 ## 4. Architecture
 
@@ -199,6 +201,7 @@ The answer is success (files, `final_url`, `content_type`, `raw_bytes`, `status`
 |---|---|---|
 | The site answered 400 to 599 | left to the keeper, which classes `status` | |
 | The request is one the driver does not offer | `failed_config` | `invalid_request` |
+| The selector to wait for is not one the engine takes | `failed_config` | `invalid_request` |
 | The requested address is private or local | `failed_config` | `blocked_host` |
 | No browser on the machine | `failed_config` | `no_browser` |
 | The page is larger than `max_bytes` in a shape that cannot be cut | `failed_config` | `too_large` |
@@ -208,6 +211,7 @@ The answer is success (files, `final_url`, `content_type`, `raw_bytes`, `status`
 | The name has no address | `failed_retryable` | `dns_failure` |
 | Nothing answered at the address | `failed_retryable` | `connection_failed` |
 | The time for the fetch ran out | `failed_retryable` | `timeout` |
+| A selector that was waited for is not in the page when the wait ends | `failed_retryable` | `timeout` |
 | The browser failed or the page could not be read | `failed_retryable` | `render_failed` |
 
 A failure carries no files. The engine's error identifiers (`net::ERR_…`) are mapped to these
@@ -216,7 +220,8 @@ reasons by a closed table in `src/main.rs`; one that is not in the table is `unc
 The trace on standard error is one JSON line, `tided.browser-trace/v1`: the browser's version,
 how the wait ended and how long it was, what became of the work the page had put off with a
 timer, which reader produced the text, counts of requests let through, skipped
-and refused, and the proxy's record of each connection asked for. The keeper reads standard error only when a driver crashes,
+and refused, and the proxy's record of each connection asked for. A fetch that failed after the browser
+started keeps what the run saw in its trace. The keeper reads standard error only when a driver crashes,
 so the trace is for the person running the driver by hand and for the gate. Facts that change
 from run to run stay there and out of the stored files.
 
@@ -321,9 +326,17 @@ quiet, or at one of two limits:
 | `settle` | 3 s | a page that does not go quiet |
 | `deferred` | 10 s | a page that has put work off: a counted timer is still to run, or a request that began as one ran has no answer yet |
 
-A `render_wait_ms` in the request is both limits at once: the one wait the caller asked for. A
-`wait_selector` is looked for every 100 ms until the wait ends, and a page is not quiet before
-it is found.
+A `render_wait_ms` in the request is both limits at once: the one wait the caller asked for.
+
+A `wait_selector` is looked for every 100 ms until the wait ends, and a page is not quiet before
+it is found. When the wait ends and nothing matches, the fetch fails as `timeout`, with the
+selector and the time waited in the message, and no page is answered: the caller said what makes
+this page ready, and it was not there (F13). The class is `failed_retryable`, because an element
+that was late once may be there on another try. A page that answered 400 or above is answered
+with that status, whether the selector matched or not. A selector the engine does not take can
+never match. The driver tries it on the empty page the browser starts on, and answers
+`invalid_request` before the site is asked for anything, so that the keeper does not try it
+again.
 
 **The timers a page set.** A page that shows a heading and asks for its body four seconds later
 has a quiet network in between, and nothing in the network tells it from a page that is done
@@ -367,11 +380,12 @@ to answer is read as it was before there was a count. A document that answered 4
 that no server answered, is not asked for its count: its answer stands whatever its scripts
 would do next.
 
-When the frame goes to another document the wait starts again for it, so a page that sends its
-frame on from a timer is followed like one that does so at once. The timers of the next document
-are counted as well, unless a document before it held the wait with its own: a fetch waits for
-the timers of one document, and reads the one after it when it is quiet. A page that loads
-itself again every two seconds would otherwise be waited for as often as it does.
+When the frame goes to another document the wait starts again for it, and a selector is looked
+for anew. A page that sends its frame on from a timer is therefore followed like one that does
+so at once. The timers of the next document are counted as well, unless a document before it
+held the wait with its own: a fetch waits for the timers of one document, and reads the one
+after it when it is quiet. A page that loads itself again every two seconds would otherwise be
+waited for as often as it does.
 
 How the wait went is in the trace: how it ended (`quiet`, `settle_time`, `load_timeout`), how
 long it was, whether the selector was found, and what became of the work the page had put off
@@ -519,3 +533,4 @@ Open, with the phase that settles each:
 | A WebSocket or a service worker to a host no page request named (refused today) | Pages that load data only that way read without it | M1 |
 | Windows (process groups and pipes differ) | A third platform | after M2 |
 | Where `-auto` places this driver among the keeper's browser drivers (last today) | Which driver a default install starts | `tided-io/tided` |
+| What `tided-driver-cdp` and `tided-driver-playwright` answer when a selector never appears (the page, today: reported from `drivers/cdp/cdp.go` and `drivers/playwright/lib.mjs` at `52d35c7`) | One answer to one request, whichever driver ran | `tided-io/tided-plugins` |
