@@ -198,6 +198,9 @@ def _():
         failed(a, status=status)
         eq(a.get("outcome", ""), "", "%s: the keeper classes a status" % path)
     eq(run({"source": "/busy"}).get("retry_after_s"), 7, "retry_after_s")
+    # A fetch that failed keeps what the run saw of the page in its trace.
+    a = run({"source": "/forbidden"})
+    assert a.trace["browser"] and a.trace["settled"] == "quiet" and a.trace["requests"] >= 1, a.trace
 
 
 @case("a redirect to a private or local address is refused")
