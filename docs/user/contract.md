@@ -37,8 +37,8 @@ program does not know. 128 plus the signal number when a signal ended it.
 | `source` | string | The address to read. `http` or `https`, with a host, without a user name or password. Required. |
 | `shape` | string | `page` (the default): text. `raw`: the rendered HTML. `json`: the document as JSON. Any other shape is refused. |
 | `max_bytes` | number | The byte limit of a file. 8 MiB when absent or zero. |
-| `render_wait_ms` | number | The longest wait for the page to go quiet after it loads. 3000 when absent or zero, 60000 at most. |
-| `wait_selector` | string | A CSS selector to wait for, up to the same limit. |
+| `render_wait_ms` | number | The one limit of the wait after the page loads, 60000 at most. When absent or zero the wait has two limits: 3000 for a page that does not go quiet, 10000 for one that has put work off with a timer. See [The wait](#the-wait). |
+| `wait_selector` | string | A CSS selector to wait for, until the wait ends. |
 | `capture` | string | `snapshot` (the default) or `package`. `screenshot` is refused. |
 | `keep_raw` | boolean | Adds the rendered HTML as a second file, `raw`. |
 | `browser_path` | string | Path or name of the browser for this fetch. |
@@ -60,6 +60,38 @@ sentence saying which part. The reasons:
 The driver starts the browser with the keeper's user agent, `TIDED/0.1 (+https://tided.io/bot)`. The
 document request, the requests the page makes and the value a script reads carry it, so a site
 sees the client the keeper read `robots.txt` for.
+
+## The wait
+
+The driver reads a page when it is done. A page is done when it is quiet: no request is in
+flight, the network has said nothing for 0.5 s, and no timer the driver counts is still to run
+or has just run.
+
+The driver counts the one-shot timers (`setTimeout`) a page sets while it starts, when their
+delay is from 0.5 s to 5 s, and a timer that the callback of such a timer sets. A page that
+shows a heading and loads its body from a timer three seconds later is therefore read with the
+body. A request such a timer starts is waited for until it is answered. `setInterval` is never
+counted.
+
+Two limits end the wait of a page that is not quiet:
+
+| The page | Limit when no wait is named |
+|---|---|
+| does not go quiet: a poller, a live feed | 3 s |
+| has put work off: a counted timer is still to run, or a request one started has no answer yet | 10 s |
+
+`render_wait_ms` replaces both with the one wait you name. The [trace](#trace) says which way
+the wait ended and how long it was.
+
+A page that sends its frame on is waited for again where it goes. The timers of one document are
+waited for in a fetch: when a page sends its frame on after its timers have held the wait, the
+next one is read when it is quiet.
+
+To count the timers the driver runs a script in the page before the page's own scripts. It wraps
+`setTimeout`, `clearTimeout` and `clearInterval` in the top frame and keeps its count at
+`window.tidedTimers`. Nothing about it is hidden: a page can read the count and print the
+wrappers. A timer runs when and as it would without them.
+[limitations.md](limitations.md) says what is not counted and what the count costs.
 
 ## Answer
 
@@ -97,7 +129,7 @@ page is never returned as content.
 | `failed_permanent` | `tls_failure` | The certificate or the TLS handshake failed. |
 | `failed_retryable` | `dns_failure` | The name has no address. |
 | `failed_retryable` | `connection_failed` | Nothing answered at the address, or at the address the page sent its frame on to. |
-| `failed_retryable` | `timeout` | The address did not answer in 30 s, or the time for the fetch ran out: 75 s plus the wait for quiet. |
+| `failed_retryable` | `timeout` | The address did not answer in 30 s, or the time for the fetch ran out: 75 s plus the wait the request names. |
 | `failed_retryable` | `render_failed` | The browser did not start, ended early, or the page could not be read: it crashed, it went to another document while it was read, or its rendered HTML was asked for and could not be collected. |
 | `failed_retryable` | `unclassified` | The engine reported an error the driver has no reason for. |
 
@@ -143,7 +175,7 @@ out to stay within the size the keeper reads back.
 One JSON line on standard error per fetch:
 
 ```json
-{"schema":"tided.browser-trace/v1","browser":"Chrome/159.0.8154.113","settled":"quiet","reader":"script","requests":2,"skipped":0,"refused":[],"connections":12,"dials":[{"host":"example.com","port":443,"outcome":"connected"},{"host":"www.google.com","port":443,"outcome":"unrequested"}],"elapsed_ms":946}
+{"schema":"tided.browser-trace/v1","browser":"Chrome/159.0.8154.113","settled":"quiet","waited_ms":531,"reader":"script","requests":2,"skipped":0,"refused":[],"connections":12,"dials":[{"host":"example.com","port":443,"outcome":"connected"},{"host":"www.google.com","port":443,"outcome":"unrequested"}],"elapsed_ms":946}
 ```
 
 (`dials` is shortened here.)
@@ -151,8 +183,11 @@ One JSON line on standard error per fetch:
 | Field | Meaning |
 |---|---|
 | `browser` | The engine and its version. |
-| `settled` | `quiet`: the page loaded and its network went quiet. `settle_time`: the wait ran out first. `load_timeout`: the load event never came. |
+| `settled` | `quiet`: the page loaded and went quiet. `settle_time`: a limit of the wait came first. `load_timeout`: the load event never came. |
+| `waited_ms` | Milliseconds from the load event to the end of the wait. After a move they are those of the last document, and so is `deferred`. |
 | `selector` | `found` or `missing`, when a selector was asked for. |
+| `deferred` | Present when the wait counted a timer of the page. `done`: every such timer ran and what it asked for was answered. `unfinished`: the wait ended first. |
+| `deferred_ms` | With `deferred`: milliseconds from the load event to the last moment that work was seen going on. |
 | `reader` | `script`: the driver's reader produced the text. `fallback`: it failed on this page and the engine's own layout text was used, which applies none of the rules under [Files](#files). |
 | `requests`, `skipped` | Requests of the page let through, and images, media and fonts left unfetched. |
 | `refused` | Requests the guard refused, at most 8 shown. |

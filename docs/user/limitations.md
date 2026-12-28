@@ -40,6 +40,15 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
 - **The document title is not in the text.** It is the first line of `outline.txt` in a package.
 - **Closed shadow trees and frames are not read.** Text inside an `iframe` belongs to another
   document and is left out.
+- **Work a page puts off is waited for only when a counted timer shows it.** The driver counts
+  the one-shot timers of the top frame with a delay of 0.5 s to 5 s that a page sets while it
+  starts ([contract.md](contract.md#the-wait)). Content that comes from a timer of more than
+  5 s, from a timer in a frame or a worker, from a handler given as text, from
+  `requestAnimationFrame` or `requestIdleCallback`, on scroll or on a click is read only when it
+  is there as the page goes quiet. Name a `wait_selector` and a `render_wait` for such a page.
+- **The timers of one document are waited for in a fetch.** When a page that was waited for
+  sends its frame on, the next one is read when it is quiet, without what its own timers would
+  bring. A `wait_selector` is looked for there for 3 s, or for the `render_wait` you name.
 - **A page nested more than 1,000 elements deep is cut there.** The answer has
   `reader_truncated` set. A few hundred levels further down the engine itself fails on the page,
   and the answer is `render_failed`.
@@ -54,10 +63,18 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
 
 ## Costs to know
 
-- One fetch starts one browser. On the machine in the design note a fetch takes about one
-  second, half of it the wait for the page to go quiet.
-- A page that never goes quiet (a poller, a live feed) is read when the wait runs out: 3 s
-  unless `render_wait` says otherwise.
+- One fetch starts one browser. On the machine in the design note a fetch of a page that sets
+  no timer takes about one second, half of it the wait for the page to go quiet.
+- A page that sets a timer of 0.5 s to 5 s while it starts is read after that timer has run,
+  whatever the timer does. On the same machine a page with a clock that sets a timer every
+  second took 3.0 s where it had taken 1.0 s, and a page that shows a notice 1.5 s in took 2.5 s
+  where it had taken 1.0 s without the notice.
+- A page that never goes quiet (a poller, a live feed) is read when the wait runs out: 3 s, or
+  2 s after the work of its timers was last seen when that is later, and 10 s at most, unless
+  `render_wait` says otherwise.
+- A `fetch` whose body the page does not read keeps a page from going quiet, because the browser
+  reports no end for such a request. A page that reports a visit that way two seconds in took
+  4.5 s where it had taken 1.0 s.
 - The browser makes connections of its own (update and sign-in hosts). The driver refuses them;
   the trace lists each as `unrequested`.
 - The driver is not a jail for the browser. The engine's own sandbox stays on and the profile is
