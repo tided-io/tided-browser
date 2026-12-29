@@ -467,6 +467,11 @@ PAGES = {
     "/workertext.js": ("text/javascript", "setTimeout(() => postMessage('Strong tides until Friday.'), 1000);\n"),
     # Names an address to be loaded ahead of a visit, in both of the ways there are.
     "/ahead.html": ("text/html", "<!DOCTYPE html><title>Ahead</title><p>Tide report.</p><script type='speculationrules'>{\"prefetch\": [{\"source\": \"list\", \"urls\": [\"/ahead/fetched.html\"], \"eagerness\": \"immediate\"}], \"prerender\": [{\"source\": \"list\", \"urls\": [\"/ahead/rendered.html\"], \"eagerness\": \"immediate\"}]}</script>"),
+    # Keeps its scripts busy for 3 s from its load on, with the element in place.
+    "/busystart.html": ("text/html", "<!DOCTYPE html><title>Busy</title><p id='notice'>Tide report.</p><script>addEventListener('load', () => setTimeout(() => { const t = performance.now(); while (performance.now() - t < 3000); }));</script>"),
+    # Asks for the page proper as it has loaded, and writes it over itself. The page proper asks
+    # for its text as it starts.
+    "/shell.html": ("text/html", "<!DOCTYPE html><title>Shell</title><p>Before.</p><script>addEventListener('load', () => fetch('/proper.html').then(r => r.text()).then(t => { document.open(); document.write(t); document.close(); }));</script>"),
     "/named.html": ("text/html", "<!DOCTYPE html><title>Named</title><p id='notice'>Tide report.</p><form name='querySelector'></form>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),
@@ -560,12 +565,15 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path == "/slow.ico":
             time.sleep(2.5)
             return self.send(404, "text/plain", "")
+        if path == "/proper.html":
+            time.sleep(1.5)
+            return self.send(200, "text/html", "<!DOCTYPE html><title>Proper</title><h1>Tide warning</h1><script>fetch('/api/slow.json?2.0').then(r => r.json()).then(d => document.body.append(d.text));</script>")
         if path == "/starting.html":
             # An application that starts once its first request is answered, and then sets a timer.
             time.sleep(0.3)
             return self.send(200, "text/html", "<!DOCTYPE html><title>Starting</title><p>Early text.</p><script>fetch('/api/items.json').then(r => r.json()).then(() => setTimeout(() => { const p = document.createElement('p'); p.textContent = 'Late text.'; document.body.appendChild(p); }, 1500));</script>")
         if path == "/api/slow.json":
-            time.sleep(2.6)
+            time.sleep(float(self.path.partition("?")[2] or 2.6))
             return self.send(200, "application/json", json.dumps({"text": "Strong tides until Friday."}))
         if path == "/api/never.json":
             # Past the 10 s the driver waits at most. By then the browser is gone.

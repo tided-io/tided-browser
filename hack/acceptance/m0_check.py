@@ -484,6 +484,15 @@ def _():
     assert a.trace["waited_ms"] < 5000, a.trace["waited_ms"]
 
 
+@case("a page that writes the page proper over itself is read once that is done")
+def _():
+    # The page proper is there after 1.5 s, and its text 2 s later: past the 3 s from the first
+    # load event, and within the 3 s from the one that came with the page proper.
+    a = run({"source": "/shell.html"})
+    fetched(a)
+    eq((a.text(), a.trace["settled"]), ("# Tide warning\nStrong tides until Friday.\n", "quiet"), "text")
+
+
 @case("a page that never goes quiet is read when its time is up")
 def _():
     started = time.time()
@@ -667,6 +676,10 @@ def _():
     a = run({"source": "/timer.html", "wait_selector": "#notice"})
     fetched(a)
     eq((a.text(), a.trace.get("selector")), (NOTICE_TEXT, "found"), "found behind a timer")
+    # A page too busy to say so before the wait is over has longer to answer the last time.
+    a = run({"source": "/busystart.html", "render_wait_ms": 1000, "wait_selector": "#notice"})
+    fetched(a)
+    eq((a.text(), a.trace.get("selector")), ("Tide report.\n", "found"), "found in a busy page")
     # A page may have an element by the name of what looks for a selector.
     a = run({"source": "/named.html", "wait_selector": "#notice"})
     fetched(a)
