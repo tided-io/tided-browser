@@ -201,6 +201,12 @@ def _():
     # A fetch that failed keeps what the run saw of the page in its trace.
     a = run({"source": "/forbidden"})
     assert a.trace["browser"] and a.trace["settled"] == "quiet" and a.trace["requests"] >= 1, a.trace
+    # A refusal stands as it is. The page below would send its frame to a page that answers 200
+    # four seconds later: the driver does not wait on the timers of a page that refused.
+    a = run({"source": "/refusedtimer"})
+    failed(a, status=403)
+    eq(a.get("outcome", ""), "", "/refusedtimer: the keeper classes a status")
+    assert a.trace["waited_ms"] < 2500 and "deferred" not in a.trace, a.trace
 
 
 @case("a redirect to a private or local address is refused")
@@ -218,6 +224,10 @@ def _():
     fetched(a)
     eq((a.get("final_url"), a.text()), (SITE + "/static.html", STATIC_TEXT), "moved")
     failed(run({"source": "/jsmissing.html"}), status=404)
+    # A move the page puts off with a timer is followed like one it makes at once.
+    a = run({"source": "/timermove.html"})
+    fetched(a)
+    eq((a.get("final_url"), a.text()), (SITE + "/static.html", STATIC_TEXT), "moved from a timer")
 
 
 @case("a page that sends the frame to an address that does not load is a failure, never content")
@@ -302,6 +312,97 @@ def _():
     assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
 
 
+NOTICE_TEXT = "# Harbour notice\nThe slipway is closed on Monday.\n"
+
+
+@case("a page that loads its body from a timer is read with the body, with no wait named")
+def _():
+    before = hits()["paths"].get("/api/notice.json", 0)
+    a = run({"source": "/timer.html"})
+    fetched(a)
+    eq(a.text(), NOTICE_TEXT, "text")
+    eq((a.trace["settled"], a.trace.get("deferred")), ("quiet", "done"), "how the wait ended")
+    # The timer runs 3.5 s after it was set, as the page loads: past the 3 s a page has to go
+    # quiet, with half a second for a load event that is late.
+    assert 3000 <= a.trace["deferred_ms"] <= a.trace["waited_ms"] < 9000, (a.trace["deferred_ms"], a.trace["waited_ms"])
+    eq(hits()["paths"].get("/api/notice.json", 0), before + 1, "requests for the body")
+    # A body that is slow to come is waited for until its request is answered: this timer runs
+    # after 1 s and the answer takes 2.6 s more.
+    a = run({"source": "/timerslow.html"})
+    fetched(a)
+    eq(a.text(), "# Tide warning\nStrong tides until Friday.\n", "text behind a slow request")
+    eq((a.trace["settled"], a.trace.get("deferred")), ("quiet", "done"), "how the wait for a slow request ended")
+    assert 3000 <= a.trace["deferred_ms"] <= a.trace["waited_ms"] < 9000, (a.trace["deferred_ms"], a.trace["waited_ms"])
+    # A wait the caller names is the one limit. The page is read at it, and the trace says a
+    # timer was left.
+    a = run({"source": "/timer.html", "render_wait_ms": 1000})
+    fetched(a)
+    eq((a.text(), a.trace["settled"], a.trace.get("deferred")), ("# Harbour notice\n", "settle_time", "unfinished"), "a named wait")
+    assert 1000 <= a.trace["waited_ms"] < 2500, a.trace["waited_ms"]
+
+
+@case("a body that does not come holds the wait to 10 s and no longer")
+def _():
+    a = run({"source": "/timernever.html"})
+    fetched(a)
+    eq((a.text(), a.trace["settled"], a.trace.get("deferred")), ("# Tide forecast\n", "settle_time", "unfinished"), "how the wait ended")
+    assert 10000 <= a.trace["waited_ms"] < 12500, a.trace["waited_ms"]
+    eq(a.trace["deferred_ms"], a.trace["waited_ms"], "the work was still going on when the wait ended")
+
+
+@case("timers that set timers without end do not hold the wait")
+def _():
+    # Two timers down the chain are counted and run in the first 1.2 s. The network never rests,
+    # so the page is read 2 s after the work of those two was last seen, which is a little past
+    # its 3 s and far short of the 10 s a timer that is still to run may take.
+    a = run({"source": "/chain.html"})
+    fetched(a)
+    assert a.text().startswith("Chain page.\n"), a.text()
+    eq((a.trace["settled"], a.trace.get("deferred")), ("settle_time", "done"), "how the wait ended")
+    assert 3000 <= a.trace["waited_ms"] < 5000, a.trace["waited_ms"]
+    assert 1100 <= a.trace["deferred_ms"] < 2500, a.trace["deferred_ms"]
+
+
+@case("a repeating timer is not waited for")
+def _():
+    a = run({"source": "/ticker.html"})
+    fetched(a)
+    assert a.text().startswith("Ticker page.\n"), a.text()
+    eq((a.trace["settled"], a.trace.get("deferred"), "deferred_ms" in a.trace), ("quiet", None, False), "how the wait ended")
+    assert a.trace["waited_ms"] < 1500, a.trace["waited_ms"]
+
+
+TIMERS_TEXT = """a timer of less than 500 ms: 0
+a timer of 500 ms: 1, and its id is a number
+once it is cleared: 0
+a timer of 5 s: 1
+a timer of more than 5 s: 0
+a delay written as text: 1
+a repeating timer: 0
+a timer cleared as a repeating one: 0
+a timer cleared by its id as text with a fraction: 0
+a timer given as text: 0
+a counted timer runs with its arguments and the window: x y true
+timers that have run: 1
+a timer set by a counted one, 5 s down the chain: 1
+one more than 5 s down the chain: 0
+the first timer set by a counted one: 1
+a timer set by that one: 0
+a timer given as text still runs: ran, and a cleared one does not: true
+a timer set once the page has gone quiet: 0
+done
+"""
+
+
+@case("the count of a page's timers holds to its bounds, and a counted timer runs as it would")
+def _():
+    # The page reads the count itself, as any page can, and writes down what it saw.
+    a = run({"source": "/timers.html", "render_wait_ms": 8000, "wait_selector": "#done"})
+    fetched(a)
+    eq(a.text(), TIMERS_TEXT, "what the page saw of the count")
+    eq(a.trace.get("deferred"), "done", "deferred")
+
+
 @case("text in an open shadow tree is read")
 def _():
     a = run({"source": "/shadow.html"})
@@ -341,6 +442,10 @@ def _():
     a = run({"source": "/late.html", "render_wait_ms": 8000, "wait_selector": "#late"})
     fetched(a)
     eq((a.text(), a.trace.get("selector")), ("Early text.\nLate text.\n", "found"), "found")
+    # With no wait named, an element that a timer of the page brings is found too.
+    a = run({"source": "/timer.html", "wait_selector": "#notice"})
+    fetched(a)
+    eq((a.text(), a.trace.get("selector")), (NOTICE_TEXT, "found"), "found behind a timer")
     a = run({"source": "/late.html", "render_wait_ms": 600, "wait_selector": "#never"})
     fetched(a)
     eq((a.text(), a.trace.get("selector")), ("Early text.\n", "missing"), "missing")

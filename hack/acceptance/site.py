@@ -16,6 +16,7 @@ import json
 import socket
 import sys
 import threading
+import time
 
 HITS = {}
 AGENTS = {}
@@ -156,6 +157,107 @@ LATE = """<!DOCTYPE html>
 </body></html>
 """
 
+# A page that loads its body from a timer. The heading is there at once. The timer runs 3.5 s
+# later, which is after the time a page has to go quiet; its callback asks for the body a moment
+# after that, as a callback does that waits for something first, and puts it in when it answers.
+TIMER = """<!DOCTYPE html>
+<html><head><title>Timer</title></head>
+<body><h1>Harbour notice</h1>
+<script>
+setTimeout(() => {
+  setTimeout(() => {
+    fetch('/api/notice.json').then(r => r.json()).then(d => {
+      const p = document.createElement('p'); p.id = 'notice'; p.textContent = d.text; document.body.appendChild(p);
+    });
+  }, 200);
+}, 3500);
+</script></body></html>
+"""
+
+# A page whose timer asks for a body that is slow to come: the timer runs after 1 s and the
+# answer takes 2.6 s more, which is past the time a page has to go quiet.
+TIMER_SLOW = """<!DOCTYPE html>
+<html><head><title>Slow</title></head>
+<body><h1>Tide warning</h1>
+<script>
+setTimeout(() => {
+  fetch('/api/slow.json').then(r => r.json()).then(d => {
+    const p = document.createElement('p'); p.id = 'warning'; p.textContent = d.text; document.body.appendChild(p);
+  });
+}, 1000);
+</script></body></html>
+"""
+
+# Timers that set timers without end, on a page whose network never rests.
+CHAIN = """<!DOCTYPE html>
+<html><head><title>Chain</title></head>
+<body><p>Chain page.</p><p id="n">0</p>
+<script>
+let n = 0;
+const tick = () => { document.getElementById('n').textContent = String(++n); setTimeout(tick, 600); };
+setTimeout(tick, 600);
+setInterval(() => fetch('/api/items.json?' + Date.now()), 100);
+</script></body></html>
+"""
+
+# What the driver's count of a page's timers holds, read by the page itself, and what a timer
+# does while it is counted. Every first timer is set as the page loads; the lines are written
+# out by the third timer of a chain, 1.5 s later. The page first replaces functions the engine
+# gave it, as pages with old libraries do: the count must not have to call them.
+TIMERS = """<!DOCTYPE html>
+<html><head><title>Timers</title></head>
+<body>
+<script>
+const broken = () => { throw new Error('replaced'); };
+Function.prototype.apply = Function.prototype.call = Function.prototype.bind = broken;
+Array.prototype.slice = Array.prototype[Symbol.iterator] = broken;
+Set.prototype.add = Set.prototype.delete = Reflect.apply = broken;
+const count = window.tidedTimers;
+const lines = [];
+const say = (what, got) => lines.push(what + ': ' + got);
+const nothing = () => {};
+let id = setTimeout(nothing, 499); say('a timer of less than 500 ms', count.pending); clearTimeout(id);
+id = setTimeout(nothing, 500); say('a timer of 500 ms', count.pending + ', and its id is a ' + typeof id);
+clearTimeout(id); say('once it is cleared', count.pending);
+id = setTimeout(nothing, 5000); say('a timer of 5 s', count.pending); clearTimeout(id);
+id = setTimeout(nothing, 5001); say('a timer of more than 5 s', count.pending); clearTimeout(id);
+id = setTimeout(nothing, '700'); say('a delay written as text', count.pending); clearTimeout(id);
+id = setInterval(nothing, 700); say('a repeating timer', count.pending); clearInterval(id);
+id = setTimeout(nothing, 700); clearInterval(id); say('a timer cleared as a repeating one', count.pending);
+id = setTimeout(() => { window.neverRan = true; }, 700); clearTimeout(id + '.5'); say('a timer cleared by its id as text with a fraction', count.pending);
+id = setTimeout('window.neverRan = true', 700); say('a timer given as text', count.pending); clearTimeout(id);
+setTimeout("window.fromText = 'ran'", 10);
+setTimeout(function (a, b) { say('a counted timer runs with its arguments and the window', a + ' ' + b + ' ' + (this === window)); }, 500, 'x', 'y');
+setTimeout(() => {
+  say('timers that have run', count.fired);
+  id = setTimeout(nothing, 4500); say('a timer set by a counted one, 5 s down the chain', count.pending); clearTimeout(id);
+  id = setTimeout(nothing, 4501); say('one more than 5 s down the chain', count.pending); clearTimeout(id);
+  setTimeout(() => {
+    setTimeout(() => {
+      say('a timer given as text still runs', window.fromText + ', and a cleared one does not: ' + (window.neverRan !== true));
+      // Outside the callback of any timer again, and after the page has gone quiet.
+      Promise.resolve().then(() => {
+        id = setTimeout(nothing, 700); say('a timer set once the page has gone quiet', count.pending); clearTimeout(id);
+        for (let i = 0; i < lines.length; i++) { const p = document.createElement('p'); p.textContent = lines[i]; document.body.appendChild(p); }
+        const p = document.createElement('p'); p.id = 'done'; p.textContent = 'done'; document.body.appendChild(p);
+      });
+    }, 500);
+    say('a timer set by that one', count.pending);
+  }, 500);
+  say('the first timer set by a counted one', count.pending);
+}, 500);
+</script></body></html>
+"""
+
+# A page whose timer asks for a body that does not come: the timer runs after 0.6 s and the
+# answer takes longer than the driver waits for one.
+TIMER_NEVER = """<!DOCTYPE html>
+<html><head><title>Never</title></head>
+<body><h1>Tide forecast</h1>
+<script>setTimeout(() => fetch('/api/never.json').then(r => r.text()).then(t => document.body.append(t)), 600);</script>
+</body></html>
+"""
+
 # What a reader must leave out wherever it sits: hidden text and navigation inside a table cell,
 # a gutter of line numbers in preformatted text. The second table lays the page out and is read
 # as the blocks it holds.
@@ -216,12 +318,20 @@ PAGES = {
     "/worker.html": ("text/html", WORKER),
     "/shadow.html": ("text/html", SHADOW),
     "/late.html": ("text/html", LATE),
+    "/timer.html": ("text/html", TIMER),
+    "/api/notice.json": ("application/json", json.dumps({"text": "The slipway is closed on Monday."})),
+    "/timerslow.html": ("text/html", TIMER_SLOW),
+    "/chain.html": ("text/html", CHAIN),
+    "/timers.html": ("text/html", TIMERS),
+    "/timernever.html": ("text/html", TIMER_NEVER),
+    "/ticker.html": ("text/html", "<!DOCTYPE html><title>Ticker</title><p>Ticker page.</p><p id='t'>0</p><script>let t = 0; setInterval(() => { document.getElementById('t').textContent = String(++t); }, 200);</script>"),
     "/cross.js": ("text/javascript", "document.write('<p>Cross-host script ran.</p>');"),
     "/sw.js": ("text/javascript", SW_JS),
     "/dialog.html": ("text/html", "<!DOCTYPE html><title>Dialog</title><p>Before the dialog.</p><script>alert('stop'); confirm('sure?'); document.write('<p>After the dialog.</p>');</script>"),
     "/poll.html": ("text/html", "<!DOCTYPE html><title>Poll</title><p>Polling page.</p><script>setInterval(() => fetch('/api/items.json?' + Date.now()), 100);</script>"),
     "/jsmove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/static.html');</script>"),
     "/jsmissing.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/missing');</script>"),
+    "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),
     "/data.json": ("application/json", '{"b":[1,2],"a":"x"}'),
     "/feed.xml": ("application/xml", '<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title></channel></rss>'),
@@ -233,6 +343,7 @@ REFUSALS = {
     "/missing": (404, "<!DOCTYPE html><title>Not found</title><h1>Not here</h1>", {}),
     "/empty404": (404, "", {}),
     "/forbidden": (403, "<!DOCTYPE html><title>Forbidden</title><h1>Access denied</h1><p>Enable JavaScript to continue.</p>", {}),
+    "/refusedtimer": (403, "<!DOCTYPE html><title>Forbidden</title><h1>Access denied</h1><script>setTimeout(() => location.replace('/static.html'), 4000);</script>", {}),
     "/busy": (429, "<!DOCTYPE html><title>Busy</title><h1>Slow down</h1>", {"Retry-After": "7"}),
     "/error": (500, "<!DOCTYPE html><title>Error</title><h1>Server error</h1>", {}),
 }
@@ -275,6 +386,13 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path in PAGES:
             ctype, body = PAGES[path]
             return self.send(200, ctype, body)
+        if path == "/api/slow.json":
+            time.sleep(2.6)
+            return self.send(200, "application/json", json.dumps({"text": "Strong tides until Friday."}))
+        if path == "/api/never.json":
+            # Past the 10 s the driver waits at most. By then the browser is gone.
+            time.sleep(14)
+            return self.send(200, "application/json", "{}")
         if path == "/whoami.html":
             return self.send(200, "text/html", WHOAMI % html.escape(agent))
         if path == "/whoami.txt":

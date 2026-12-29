@@ -70,6 +70,17 @@ sys.exit(0 if (f["path"], text) == ("index", "# Harbour prices\n- Mooring: 12\n-
 ' "$WORK/one.json" || fail "one-shot text"
 echo "PASS  a one-shot fetch through the keeper reads a page a script built"
 
+# A page that loads its body from a timer is read with the body, with no wait named.
+"$T" fetch "$SITE/timer.html" -driver browser -json >"$WORK/timer.json" 2>"$WORK/timer.err" || fail "one-shot fetch of a page with its body on a timer: $(cat "$WORK/timer.err")"
+want "$WORK/timer.json" outcome=fetched status=200 driver=browser next=done || fail "answer for a page with its body on a timer"
+python3 -I -c '
+import base64, json, sys
+f = json.load(open(sys.argv[1]))["files"][0]
+text = base64.b64decode(f["content"]).decode()
+sys.exit(0 if (f["path"], text) == ("index", "# Harbour notice\nThe slipway is closed on Monday.\n") else "text: %r" % text)
+' "$WORK/timer.json" || fail "text of a page with its body on a timer"
+echo "PASS  a one-shot fetch through the keeper reads a body that a timer brings"
+
 # 2. What the site or the driver refuses comes out of the keeper typed, with the next step.
 refusal() {
   path=${1}; shift
