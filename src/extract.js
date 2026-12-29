@@ -20,7 +20,7 @@
   // no text of its own.
   const SKIP = new Set(['script', 'style', 'noscript', 'template', 'svg', 'canvas', 'iframe', 'object', 'embed', 'head',
     'nav', 'footer', 'meta', 'link', 'title', 'audio', 'video', 'picture', 'source', 'track', 'map', 'area',
-    'select', 'datalist', 'textarea', 'img', 'input']);
+    'select', 'datalist', 'textarea', 'img', 'input', 'progress', 'meter']);
   const BLOCK = new Set(['address', 'article', 'aside', 'blockquote', 'body', 'caption', 'dd', 'details', 'dialog', 'div', 'dl', 'dt',
     'fieldset', 'figcaption', 'figure', 'footer', 'form', 'header', 'hgroup', 'main', 'nav', 'ol', 'p', 'section', 'summary', 'table',
     'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul']);
@@ -75,13 +75,16 @@
     if (el instanceof HTMLElement && attribute(el, 'hidden') !== null) return true;
     if (attribute(el, 'aria-hidden') === 'true') return true;
     const style = getComputedStyle(el);
-    return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
+    // An element that no part of the page shows has no style: a child of a closed shadow host that
+    // none of its slots takes.
+    return style.display === 'none' || style.display === '' || style.contentVisibility === 'hidden'
+      || style.visibility === 'hidden' || style.visibility === 'collapse';
   };
   // What an element shows: an open shadow tree in place of its own children, and in a slot of that
-  // tree the children it was given.
+  // tree the children it was given. One of those may be a slot again, and hidden.
   const kids = (node) => {
     if (shadowOf(node)) return childrenOf(shadowOf(node));
-    const given = node instanceof HTMLSlotElement ? node.assignedNodes({ flatten: true }) : [];
+    const given = node instanceof HTMLSlotElement ? node.assignedNodes() : [];
     return given.length ? given : childrenOf(node);
   };
 
