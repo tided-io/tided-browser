@@ -84,6 +84,25 @@ sys.exit(0 if (f["path"], text) == ("index", "# Harbour notice\nThe slipway is c
 ' "$WORK/timer.json" || fail "text of a page with its body on a timer"
 echo "PASS  a one-shot fetch through the keeper reads a body that a timer brings"
 
+# The keeper reads a page twice under -auto and compares the words of both readings. On pages with
+# notes and sidebars the plain fetch and this driver give the same ones. A keeper that is older
+# than that rule leaves every <aside> out of a plain fetch, and has nothing to compare.
+"$T" fetch "$SITE/asides/main.html" >"$WORK/plain.txt" 2>"$WORK/plain.err" || fail "a plain fetch of a page with a note: $(cat "$WORK/plain.err")"
+if grep -q "Caution" "$WORK/plain.txt"; then
+  for name in main role article none form share; do
+    "$T" fetch "$SITE/asides/$name.html" >"$WORK/plain.txt" 2>"$WORK/plain.err" || fail "a plain fetch of /asides/$name.html: $(cat "$WORK/plain.err")"
+    "$T" fetch "$SITE/asides/$name.html" -driver browser >"$WORK/driver.txt" 2>"$WORK/driver.err" || fail "/asides/$name.html through the driver: $(cat "$WORK/driver.err")"
+    python3 -I -c '
+import re, sys
+plain, driver = (re.findall(r"[\w:.]+", open(p, encoding="utf-8").read()) for p in sys.argv[1:3])
+sys.exit(0 if plain and plain == driver else "plain: %r\ndriver: %r" % (plain, driver))
+' "$WORK/plain.txt" "$WORK/driver.txt" || fail "the keeper and the driver read other words on /asides/$name.html"
+  done
+  echo "PASS  the keeper and the driver read the same notes and leave out the same sidebars"
+else
+  echo "NOT RUN  the same notes and sidebars in both readings: this keeper leaves every <aside> out"
+fi
+
 # 2. What the site or the driver refuses comes out of the keeper typed, with the next step.
 refusal() {
   path=${1}; shift
