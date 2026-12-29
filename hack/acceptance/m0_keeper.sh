@@ -42,7 +42,10 @@ mkdir "$WORK/tmp"
 TMPDIR="$WORK/tmp"; export TMPDIR
 TIDED_HOME="$WORK/home"; export TIDED_HOME
 TIDED_ALLOW_LOOPBACK=1; export TIDED_ALLOW_LOOPBACK
-TIDED_DRIVER_BROWSER="${CARGO_TARGET_DIR:-$ROOT/target}/release/tided-driver-browser"; export TIDED_DRIVER_BROWSER
+# The keeper runs the driver from another directory, and CARGO_TARGET_DIR may be relative to
+# this one.
+TIDED_DRIVER_BROWSER="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)/tided-driver-browser"
+export TIDED_DRIVER_BROWSER
 
 fail() { echo "FAIL  ${1}"; echo "m0_keeper: FAIL"; exit 1; }
 

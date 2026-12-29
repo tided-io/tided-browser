@@ -7,7 +7,8 @@ ROOT=$(pwd)
 PATH="$HOME/.cargo/bin:$PATH"; export PATH
 
 cargo build --release --locked >/dev/null 2>&1 || { echo "m0: the driver did not build"; cargo build --release --locked 2>&1 | tail -20; exit 1; }
-DRIVER="${CARGO_TARGET_DIR:-$ROOT/target}/release/tided-driver-browser"
+# The driver is run from another directory, and CARGO_TARGET_DIR may be relative to this one.
+DRIVER="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)/tided-driver-browser"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tided-browser-gate.XXXXXX")
 WORK=$(cd "$WORK" && pwd -P)
