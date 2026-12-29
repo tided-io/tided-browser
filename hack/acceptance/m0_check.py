@@ -446,9 +446,6 @@ def _():
     a = run({"source": "/timer.html", "wait_selector": "#notice"})
     fetched(a)
     eq((a.text(), a.trace.get("selector")), (NOTICE_TEXT, "found"), "found behind a timer")
-    a = run({"source": "/late.html", "render_wait_ms": 600, "wait_selector": "#never"})
-    fetched(a)
-    eq((a.text(), a.trace.get("selector")), ("Early text.\n", "missing"), "missing")
 
 
 @case("images, media and fonts are not fetched")

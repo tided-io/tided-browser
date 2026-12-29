@@ -277,6 +277,7 @@ fn failure(failed: Failure, proxy: &Proxy, requested: &str) -> Response {
         Failure::Timeout(text) => {
             Response::failed(RETRYABLE, "timeout", format!("{requested}: {text}"))
         }
+        Failure::Selector(text) => invalid(text),
         Failure::Render(text) | Failure::Browser(text) => {
             Response::failed(RETRYABLE, "render_failed", format!("{requested}: {text}"))
         }
@@ -697,6 +698,35 @@ mod tests {
         assert_eq!(
             (crash.outcome.as_str(), crash.reason.as_str()),
             (RETRYABLE, "render_failed")
+        );
+        // A selector that was not there when the wait ended may be there on another try. One
+        // the browser does not take never will be.
+        let missing = failure(
+            Failure::Timeout(
+                "nothing matched the selector \"#late\" in the 3.0 s waited after the page loaded"
+                    .into(),
+            ),
+            &proxy,
+            "https://example.org/a",
+        );
+        assert_eq!(
+            (missing.outcome.as_str(), missing.reason.as_str()),
+            (RETRYABLE, "timeout")
+        );
+        assert!(
+            missing.error.starts_with("https://example.org/a: ")
+                && missing.error.contains("\"#late\"")
+        );
+        let unusable = failure(
+            Failure::Selector(
+                "wait_selector \"p[\": the browser does not take it as a selector".into(),
+            ),
+            &proxy,
+            "https://example.org/a",
+        );
+        assert_eq!(
+            (unusable.outcome.as_str(), unusable.reason.as_str()),
+            (CONFIG, "invalid_request")
         );
     }
 

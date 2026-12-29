@@ -126,6 +126,8 @@ pub enum Failure {
         url: String,
     },
     Timeout(String),
+    /// The selector that was to be waited for is not one the engine takes.
+    Selector(String),
     /// The page was reached and could not be read.
     Render(String),
     /// The browser stopped answering.
@@ -549,17 +551,26 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn selector_is_there(&mut self, selector: &str) -> bool {
+    /// Whether an element matches the selector now. A selector the engine does not take can
+    /// never match: that is the caller's to put right, and no wait will.
+    fn selector_is_there(&mut self, selector: &str) -> Result<bool, Failure> {
         let expression = format!(
             "!!document.querySelector({})",
             Value::String(selector.to_string())
         );
-        self.call(
+        let Ok(answer) = self.call(
             "Runtime.evaluate",
             json!({ "expression": expression, "returnByValue": true }),
-        )
-        .map(|answer| answer["result"]["value"].as_bool() == Some(true))
-        .unwrap_or(false)
+        ) else {
+            return Ok(false);
+        };
+        if answer.get("exceptionDetails").is_some() {
+            return Err(Failure::Selector(format!(
+                "wait_selector {:?}: the browser does not take it as a selector",
+                shown(selector)
+            )));
+        }
+        Ok(answer["result"]["value"].as_bool() == Some(true))
     }
 
     /// Whether the document the frame shows is one a server answered for without refusing: the
@@ -663,7 +674,8 @@ impl Run<'_> {
         selector: &str,
     ) -> Result<Wait, Failure> {
         let deferred = deferred.max(settle);
-        let mut found = selector.is_empty();
+        // The document the selector was found in: a match in one says nothing of the next.
+        let mut found_in: Option<String> = None;
         let mut next_look = Instant::now();
         let named = |found: bool| {
             if selector.is_empty() {
@@ -679,11 +691,16 @@ impl Run<'_> {
             if let Some(why) = self.net.gone.take() {
                 return Err(Failure::Render(why));
             }
+            let found =
+                selector.is_empty() || (found_in.is_some() && found_in == self.net.committed);
             match self.net.loaded {
                 Some(at) => {
                     if now >= next_look {
                         if !found {
-                            found = self.selector_is_there(selector);
+                            let document = self.net.committed.clone();
+                            if self.selector_is_there(selector)? {
+                                found_in = document;
+                            }
                         }
                         self.look(false);
                         next_look = Instant::now() + PROBE_EVERY;
@@ -726,6 +743,9 @@ impl Run<'_> {
                 }
                 None if now.duration_since(self.net.nav_started) >= LOAD_TIMEOUT => {
                     if self.net.dom_ready {
+                        // The selector was never looked for in this document: the wait for it
+                        // starts at the load event, which did not come.
+                        let found = found || self.selector_is_there(selector)?;
                         return Ok(Wait {
                             settled: "load_timeout",
                             selector: named(found),
@@ -771,6 +791,29 @@ fn timers_script() -> String {
         .replace("__FLOOR__", &TIMER_FLOOR.as_millis().to_string())
         .replace("__CAP__", &TIMER_CAP.as_millis().to_string())
         .replace("__DEPTH__", &TIMER_DEPTH.to_string())
+}
+
+/// How much of a selector a failure repeats.
+const MAX_SELECTOR_SHOWN: usize = 120;
+
+fn shown(selector: &str) -> String {
+    selector.chars().take(MAX_SELECTOR_SHOWN).collect()
+}
+
+/// The failure for a selector that was asked for and was not there when the wait ended.
+fn missing(selector: &str, wait: &Wait) -> Failure {
+    let shown = shown(selector);
+    Failure::Timeout(if wait.settled == "load_timeout" {
+        format!(
+            "nothing matched the selector {shown:?}, and the page had not finished loading after {} s",
+            LOAD_TIMEOUT.as_secs()
+        )
+    } else {
+        format!(
+            "nothing matched the selector {shown:?} in the {:.1} s waited after the page loaded",
+            wait.waited.as_secs_f64()
+        )
+    })
 }
 
 /// The script that reads the page. It runs in a world of its own, where the page's scripts
@@ -886,6 +929,12 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
         json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
     )?;
 
+    // A selector the engine does not take can never match, and the empty page the browser starts
+    // on tells: the site is asked for nothing.
+    if !opts.wait_selector.is_empty() {
+        run.selector_is_there(&opts.wait_selector)?;
+    }
+
     run.net.nav_started = Instant::now();
     let nav = run.navigate(&opts.url)?;
     if run.net.frame.is_empty() {
@@ -975,6 +1024,12 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
             refused: true,
         });
     }
+    // The page answered, and the element the caller waits for is not in it. What is there is
+    // not the page that was asked for, and is not handed on as if it were.
+    if wait.selector == "missing" {
+        return Err(missing(&opts.wait_selector, &wait));
+    }
+
     let script = EXTRACT
         .replace("__MAX__", &opts.max_chars.to_string())
         .replace("__HTML__", if opts.want_html { "true" } else { "false" });
@@ -2331,6 +2386,127 @@ pub mod tests {
             page.waited >= Duration::from_millis(900),
             "{:?}",
             page.waited
+        );
+    }
+
+    #[test]
+    fn a_selector_that_never_appears_is_a_timeout_and_no_page() {
+        let (script, sent) = Script::new(browser(Served {
+            selector_at: u64::MAX,
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/app");
+        opts.wait_selector = "#never".into();
+        let mut page = Page::default();
+        match super::read(&mut cdp, &opts, deadline(), &mut page) {
+            Err(Failure::Timeout(text)) => {
+                assert!(
+                    text.starts_with("nothing matched the selector \"#never\" in the ")
+                        && text.ends_with(" s waited after the page loaded"),
+                    "{text}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        // What the run saw is kept for the trace, and nothing was read from the page.
+        assert_eq!(
+            (
+                page.product.as_str(),
+                page.settled,
+                page.selector,
+                page.requests
+            ),
+            ("Scripted/1.0", "settle_time", "missing", 1)
+        );
+        assert!(
+            page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(1200),
+            "{:?}",
+            page.waited
+        );
+        assert!(page.text.is_empty() && readings(&sent.lock().unwrap()).is_empty());
+
+        // A long selector is not repeated whole.
+        let (script, _) = Script::new(browser(Served {
+            selector_at: u64::MAX,
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        opts.wait_selector = "a".repeat(4000);
+        match read(&mut cdp, &opts, deadline()) {
+            Err(Failure::Timeout(text)) => assert!(text.len() < 300, "{}", text.len()),
+            other => panic!("{other:?}"),
+        }
+
+        // A refusal by the page is still its status.
+        let (script, _) = Script::new(browser(Served {
+            status: 404,
+            selector_at: u64::MAX,
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        opts.wait_selector = "#never".into();
+        assert!(matches!(
+            read(&mut cdp, &opts, deadline()),
+            Err(Failure::Status { status: 404, .. })
+        ));
+    }
+
+    #[test]
+    fn a_selector_the_engine_does_not_take_is_the_callers_to_put_right() {
+        let mut inner = browser(Served::default());
+        let (script, sent) = Script::new(move |command: &Value| {
+            if expression(command).starts_with("!!document.querySelector") {
+                let id = command["id"].as_u64().unwrap();
+                return vec![json!({ "id": id, "result": {
+                    "result": { "type": "object", "subtype": "error" },
+                    "exceptionDetails": { "text": "Uncaught SyntaxError" } } })];
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/app");
+        opts.wait_selector = "p[".into();
+        let started = Instant::now();
+        match read(&mut cdp, &opts, deadline()) {
+            Err(Failure::Selector(text)) => assert!(text.contains("\"p[\""), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        // It is said before the site is asked for anything, and without the wait.
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(sent_with(&sent.lock().unwrap(), "Page.navigate").is_empty());
+    }
+
+    #[test]
+    fn a_selector_found_in_one_document_is_looked_for_again_in_the_next() {
+        let (script, _) = Script::new(moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/next".into()),
+            after: |_| 700,
+            has_element: |n| n == 1,
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.wait_selector = "#ready".into();
+        let mut page = Page::default();
+        match super::read(&mut cdp, &opts, deadline(), &mut page) {
+            Err(Failure::Timeout(text)) => {
+                assert!(text.contains("nothing matched the selector"), "{text}")
+            }
+            other => panic!("the first document's element was taken for the second's: {other:?}"),
+        }
+        assert_eq!(page.selector, "missing");
+
+        // The other way round: the element is on the page the frame ends on.
+        let (script, _) = Script::new(moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/next".into()),
+            after: |_| 0,
+            has_element: |n| n == 2,
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.selector, page.text.as_str()),
+            ("found", "Document 2.")
         );
     }
 
