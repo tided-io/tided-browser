@@ -468,12 +468,14 @@ The page is read by a script in an isolated world, so the page's own scripts can
 the reader sees of the DOM API. The names on a page still reach it: a form answers with a control
 of its own where a script asks it for a property of that name. So the reader asks the prototypes of
 the DOM what a node is and holds. It walks the rendered tree and leaves out scripts and styles,
-`nav` and `footer`, form controls, embedded media and frames, and anything hidden. An `aside` is
+`nav` and `footer`, form fields, embedded media and frames, and anything hidden. An `aside` is
 read in the main part of the page (`main` or `role="main"`, else an `article` that is not itself in
 an `aside`) and left out beside it. On a page that marks no main part it is read, unless more than
 three quarters of its letters and digits stand in links, or the rest of the page is a script's empty
-shell. This is the rule of the keeper's own page shape, because the keeper compares the words of
-both readings to tell a short page from an unrendered one.
+shell: a script runs, and there is no text, or less than 400 bytes of it and no more than two links
+on the page. A finished page as short as that is taken for a shell too, and a note on it is left
+out. This is the rule of the keeper's own page shape after `v0.1.0-rc.2`, because the keeper compares
+the words of both readings to tell a short page from an unrendered one.
 Headings become `#` lines, list items `- ` lines, preformatted text a fenced block. A table row
 is one line with ` | ` between its cells; a row whose cells hold headings, lists or other
 blocks lays the page out, and is read as those blocks. The same rules hold inside a cell and

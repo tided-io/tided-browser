@@ -40,6 +40,11 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
 - **The document title is not in the text.** It is the first line of `outline.txt` in a package.
 - **Closed shadow trees and frames are not read.** Text inside an `iframe` belongs to another
   document and is left out.
+- **A note on a short page can be left out.** On a page with neither `main` nor `article`, a script
+  and less than 400 bytes of text beside the `aside` parts look like a page that is not built yet,
+  and those parts are left out ([contract.md](contract.md#files)).
+- **A sidebar inside `main` or `article` is read** as part of the page, its links and advertising
+  included.
 - **Work a page puts off is waited for only when a counted timer shows it.** The driver counts
   the one-shot timers of the top frame with a delay of 0.5 s to 5 s that a page sets while it
   starts ([contract.md](contract.md#the-wait)). Content that comes from a timer of more than
