@@ -1968,6 +1968,7 @@ pub mod tests {
             ),
             paused("f-img", "http://images.example.org/logo.png", "Image"),
             paused("f-priv", "http://10.0.0.7/admin", "Fetch"),
+            paused("f-again", "http://10.0.0.7/admin", "Fetch"),
             paused("f-meta", "http://169.254.169.254/latest/meta-data/", "XHR"),
             paused("f-file", "file:///etc/passwd", "Fetch"),
             paused("f-data", "data:text/plain,hi", "Fetch"),
@@ -2000,6 +2001,7 @@ pub mod tests {
             (page.data[0].url.as_str(), page.data[0].body.as_slice()),
             ("http://api.example.org/api/items", b"{\"n\":1}".as_slice())
         );
+        // A reason is named once, however often it comes up.
         // Only the hosts of requests that were let through are approved for the proxy: no host
         // of a skipped or refused request, and no host of a socket, which is not a request the
         // reader holds.
@@ -2032,6 +2034,7 @@ pub mod tests {
             [
                 ("f-img", "BlockedByClient"),
                 ("f-priv", "AddressUnreachable"),
+                ("f-again", "AddressUnreachable"),
                 ("f-meta", "AddressUnreachable"),
                 ("f-file", "AddressUnreachable")
             ]
@@ -2333,6 +2336,98 @@ pub mod tests {
         ));
     }
 
+    /// A browser that serves a page whose events up to the load event come at other times: `at`
+    /// says how many milliseconds after the navigation, for the event it is given.
+    fn loading(
+        served: Served,
+        at: impl Fn(&str) -> Option<u64> + 'static,
+    ) -> impl FnMut(&Value) -> Vec<Value> {
+        let mut inner = browser(served);
+        move |command: &Value| {
+            let mut out = inner(command);
+            if command["method"] == "Page.navigate" {
+                out.retain_mut(|message| {
+                    let after = at(message["method"].as_str().unwrap_or(""));
+                    message["after"] = json!(after.unwrap_or(0));
+                    after.is_some()
+                });
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn a_page_has_a_quiet_period_after_it_has_loaded() {
+        // The load event comes 800 ms after the last request ended. What the page does then has
+        // yet to show in its network.
+        let (script, _) = Script::new(loading(Served::default(), |event| {
+            Some(if event == "Page.loadEventFired" {
+                800
+            } else {
+                0
+            })
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.settled, "quiet");
+        assert!(
+            page.waited >= Duration::from_millis(500) && page.waited < Duration::from_millis(600),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    #[test]
+    fn a_page_that_does_not_finish_loading_is_read_when_it_has_been_parsed() {
+        let without_load = |event: &str| (event != "Page.loadEventFired").then_some(0);
+        let mut opts = options("http://example.org/start");
+        let (script, _) = Script::new(loading(Served::default(), without_load));
+        let mut cdp = Cdp::new(Box::new(script));
+        let started = Instant::now();
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.settled, page.selector, page.text.as_str()),
+            ("load_timeout", "", "# Heading\nBody text.")
+        );
+        assert!(
+            started.elapsed() >= LOAD_TIMEOUT && started.elapsed() < LOAD_TIMEOUT * 2,
+            "{:?}",
+            started.elapsed()
+        );
+
+        // A selector is looked for then, and not before: the wait for it starts at the load.
+        opts.wait_selector = "#ready".into();
+        for (selector_at, found) in [(0, true), (u64::MAX, false)] {
+            let served = Served {
+                selector_at,
+                ..Served::default()
+            };
+            let (script, _) = Script::new(loading(served, without_load));
+            let mut cdp = Cdp::new(Box::new(script));
+            match read(&mut cdp, &opts, deadline()) {
+                Ok(page) => assert_eq!((page.selector, found), ("found", true)),
+                Err(Failure::Timeout(text)) => {
+                    assert!(
+                        !found && text.contains("not finished loading after 2 s"),
+                        "{text}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // One that was not parsed to its end is no page.
+        opts.wait_selector.clear();
+        let (script, _) = Script::new(loading(Served::default(), |event| {
+            (!matches!(event, "Page.loadEventFired" | "Page.domContentEventFired")).then_some(0)
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        match read(&mut cdp, &opts, deadline()) {
+            Err(Failure::Timeout(text)) => assert_eq!(text, "the page did not load in 2 s"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_page_that_never_goes_quiet_is_read_when_its_time_is_up() {
         // A request that stays open, as a long poll does.
@@ -2486,6 +2581,61 @@ pub mod tests {
     }
 
     #[test]
+    fn the_count_is_closed_when_the_page_goes_quiet_or_has_had_its_time() {
+        // A timer that never runs keeps the wait open, so that there are looks to the end of it.
+        let busy = vec![event(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "poll", "request": { "url": "http://example.org/poll" }, "type": "Fetch" }),
+        )];
+        for (settle, extra) in [
+            // The page is quiet long before its 1.5 s are over.
+            (1500, vec![]),
+            // The page is never quiet, and has had its time after 500 ms.
+            (500, busy),
+        ] {
+            let (script, sent) = Script::new(browser(Served {
+                extra,
+                timers: vec![Timer {
+                    at: u64::MAX,
+                    events: vec![],
+                }],
+                ..Served::default()
+            }));
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.settle = Duration::from_millis(settle);
+            read(&mut cdp, &opts, deadline()).unwrap();
+            // A look every 100 ms or so: the first few leave the count open, those after 500 ms
+            // do not, and there are more than ten of these.
+            let sent = sent.lock().unwrap();
+            let looks = looks(&sent);
+            let open = looks.iter().take_while(|l| !closes(l, "D1")).count();
+            assert!((3..=6).contains(&open), "{open} of {}", looks.len());
+            assert!(looks.len() - open >= 7, "{open} of {}", looks.len());
+        }
+    }
+
+    #[test]
+    fn a_timer_that_ran_between_two_looks_is_part_of_the_trace() {
+        // The page was too busy to answer a look while its timer was still to run.
+        let mut inner = browser(Served::default());
+        let mut looked = 0;
+        let (script, _) = Script::new(move |command: &Value| {
+            if !is_look(command) {
+                return inner(command);
+            }
+            looked += 1;
+            vec![
+                json!({ "id": command["id"], "result": { "result": { "type": "object", "value": [0, u8::from(looked > 2), "D1"] } } }),
+            ]
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("quiet", "done"));
+        assert!(page.deferred_for >= Duration::from_millis(150));
+    }
+
+    #[test]
     fn a_timer_that_ran_before_the_page_had_loaded_is_not_waited_for() {
         // The first look finds one timer that has run already and none still to run: what the
         // page did while it loaded is behind it, as it is for a page with no timer.
@@ -2556,38 +2706,46 @@ pub mod tests {
 
     #[test]
     fn a_request_that_began_as_a_timer_ran_is_waited_for_until_it_is_answered() {
-        // The timer runs 300 ms after the page loaded and asks for the body, which takes 2.5 s
-        // to come: longer than the grace that follows a timer.
-        let (asked, answer) = asked_from_a_timer("X2");
-        let served = Served {
-            timers: vec![Timer {
-                at: 300,
-                events: asked,
-            }],
-            after: vec![(2800, answer)],
-            text_late: Some("# Heading\nBody text.\nLate body."),
-            ..Served::default()
-        };
-        let (script, _) = Script::new(browser(served));
-        let mut cdp = Cdp::new(Box::new(script));
-        let mut opts = options("http://example.org/start");
-        opts.deferred = Duration::from_secs(8);
-        let page = read(&mut cdp, &opts, deadline()).unwrap();
-        assert_eq!(
-            (page.settled, page.deferred, page.text.as_str()),
-            ("quiet", "done", "# Heading\nBody text.\nLate body.")
-        );
-        assert!(
-            page.waited >= Duration::from_millis(3250) && page.waited < Duration::from_secs(6),
-            "{:?}",
-            page.waited
-        );
-        // The work was last seen when the answer came.
-        assert!(
-            page.deferred_for >= Duration::from_millis(2750) && page.deferred_for < page.waited,
-            "{:?}",
-            page.deferred_for
-        );
+        // The timer runs 300 ms after the page loaded and asks for the body, at once or 200 ms
+        // later, as a callback does that waits for something first. The body takes until 2.8 s to
+        // come: longer than the grace that follows a timer.
+        for at_once in [true, false] {
+            let (asked, answer) = asked_from_a_timer("X2");
+            let (with_it, later) = if at_once {
+                (asked, vec![])
+            } else {
+                (vec![], asked)
+            };
+            let served = Served {
+                timers: vec![Timer {
+                    at: 300,
+                    events: with_it,
+                }],
+                after: vec![(500, later), (2800, answer)],
+                text_late: Some("# Heading\nBody text.\nLate body."),
+                ..Served::default()
+            };
+            let (script, _) = Script::new(browser(served));
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.deferred = Duration::from_secs(8);
+            let page = read(&mut cdp, &opts, deadline()).unwrap();
+            assert_eq!(
+                (page.settled, page.deferred, page.text.as_str()),
+                ("quiet", "done", "# Heading\nBody text.\nLate body.")
+            );
+            assert!(
+                page.waited >= Duration::from_millis(3250) && page.waited < Duration::from_secs(6),
+                "{:?}",
+                page.waited
+            );
+            // The work was last seen when the answer came.
+            assert!(
+                page.deferred_for >= Duration::from_millis(2750) && page.deferred_for < page.waited,
+                "{:?}",
+                page.deferred_for
+            );
+        }
     }
 
     #[test]
@@ -2659,7 +2817,7 @@ pub mod tests {
             after: vec![(400, vec![poll])],
             ..Served::default()
         };
-        let (script, _) = Script::new(browser(served));
+        let (script, _) = Script::new(browser(served.clone()));
         let mut cdp = Cdp::new(Box::new(script));
         let mut opts = options("http://example.org/live");
         opts.deferred = Duration::from_secs(10);
@@ -2668,6 +2826,17 @@ pub mod tests {
         // Past its 600 ms by the 2 s that follow the timer, and far short of the 10 s.
         assert!(
             page.waited >= Duration::from_millis(2200) && page.waited < Duration::from_millis(3200),
+            "{:?}",
+            page.waited
+        );
+
+        // The time after a timer ends with the limit for all of a page's timers.
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        opts.deferred = Duration::from_millis(1200);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert!(
+            page.waited >= Duration::from_millis(1200) && page.waited < Duration::from_millis(1700),
             "{:?}",
             page.waited
         );
@@ -2695,6 +2864,18 @@ pub mod tests {
             );
             assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
         }
+
+        // That holds for every document after the first that was waited for. The second sends
+        // the frame on as it loads, and the timer of the third is not waited for.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |n| Some(format!("http://example.org/{n}")),
+            after: |n| if n == 2 { 0 } else { 700 },
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 3.");
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 0));
 
         // A document that does not hold the wait leaves it to the next: the first sends the
         // frame on as it loads, and the second from a timer, to a third.
@@ -3428,10 +3609,18 @@ pub mod tests {
             ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
-        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+        let mut page = Page::default();
+        match super::read(
+            &mut cdp,
+            &options("http://example.org/start"),
+            deadline(),
+            &mut page,
+        ) {
             Err(Failure::Astray { url }) => assert_eq!(url, "http://example.org/6"),
             other => panic!("{other:?}"),
         }
+        // The trace of a fetch that failed says which move was not followed.
+        assert_eq!(page.refused, ["http://example.org/6: not followed"]);
         let commands = sent.lock().unwrap();
         assert_eq!(documents(&commands), (1 + MAX_MOVES, 1));
         assert!(readings(&commands).is_empty());
