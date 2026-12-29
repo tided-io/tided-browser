@@ -603,6 +603,9 @@ impl Run<'_> {
                                 ..Timers::default()
                             };
                         }
+                        // What the document that was left still asked for is no work of this
+                        // one, and the engine does not tell of its end.
+                        self.net.in_flight.clear();
                         self.net.committed = Some(loader);
                         self.net.posted = self.net.moving.take().is_some_and(|by| by.posts);
                     }
@@ -3791,6 +3794,26 @@ pub mod tests {
             assert!(page.waited < Duration::from_secs(1), "{:?}", page.waited);
             assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
         }
+
+        // What the page was still asking for as it was left is not waited for: the engine tells
+        // of no end to it.
+        let mut inner = moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/next".into()),
+            ..Moving::default()
+        });
+        let (script, _) = Script::new(move |command: &Value| {
+            let mut out = inner(command);
+            if command["params"]["requestId"] == "f-1" {
+                out.push(event(
+                    "Network.requestWillBeSent",
+                    json!({ "requestId": "icon", "loaderId": "L1", "request": { "url": "http://example.org/icon" }, "type": "Other" }),
+                ));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.text.as_str(), page.settled), ("Document 2.", "quiet"));
 
         // An address that brings no document leaves the frame where it is, and that is read.
         let (script, _) = Script::new(moving(Moving {
