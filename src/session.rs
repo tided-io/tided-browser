@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 /// A page counts as quiet when nothing is in flight and no network event came for this long.
 const QUIET: Duration = Duration::from_millis(500);
-/// How long a document may take to fire its load event.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a document may take to answer, and to fire its load event. The unit tests do not wait
+/// as long.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How long one protocol command may take to be answered.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a selector that is waited for is looked for, and the page's timers looked at.
@@ -193,6 +194,10 @@ struct Net {
     again: Option<String>,
     /// Whether the wait found a reason: the next request for a document is the driver's own.
     reloading: bool,
+    /// The request for another document that the frame is on its way to, and when it began. It
+    /// ends when the document is there, or when the request comes to none: it was given up or
+    /// failed, or the answer was one the engine shows nothing for, such as a download.
+    moving: Option<(String, Instant)>,
     /// Whether the wait is over: the frame stays where it is while the page is read.
     reading: bool,
     nav_started: Instant,
@@ -468,6 +473,8 @@ impl Run<'_> {
             }
             "Network.requestWillBeSent" => {
                 let id = text(&params["requestId"]);
+                // A redirect sends the same request again: it began when it was first sent.
+                let began = *self.net.in_flight.entry(id.clone()).or_insert(now);
                 // A document of the top frame. An engine that names no frame here is taken to
                 // mean the top one.
                 if params["type"].as_str() == Some("Document")
@@ -476,12 +483,13 @@ impl Run<'_> {
                         .is_none_or(|f| f == self.net.frame.as_str())
                 {
                     self.net.document_requests.insert(id.clone());
+                    if self.net.committed.is_some() {
+                        self.net.moving = Some((id.clone(), began));
+                    }
                 }
                 if self.timers.owed_until.is_some_and(|until| now < until) {
-                    self.timers.owed.insert(id.clone());
+                    self.timers.owed.insert(id);
                 }
-                // A redirect sends the same request again: it began when it was first sent.
-                self.net.in_flight.entry(id).or_insert(now);
                 self.net.last = Some(now);
             }
             "Network.responseReceived" => {
@@ -532,6 +540,7 @@ impl Run<'_> {
                     self.net.document_error =
                         Some(error).filter(|e| !e.is_empty()).map(str::to_string);
                 }
+                self.net.moving.take_if(|(moving, _)| moving == id);
                 self.net.in_flight.remove(id);
                 self.timers.request_answered(id, now);
                 self.net.last = Some(now);
@@ -557,6 +566,7 @@ impl Run<'_> {
                             };
                         }
                         self.net.committed = Some(loader);
+                        self.net.moving = None;
                     }
                     // Set when the frame shows the engine's own page for an address it could
                     // not load.
@@ -704,6 +714,10 @@ impl Run<'_> {
     /// With `close`, the count is closed from here on to timers that no counted timer's
     /// callback set. A look that is not answered leaves what was known.
     fn look(&mut self, close: bool) {
+        // The frame may have set out for another document while the selector was looked for.
+        if self.net.moving.is_some() {
+            return;
+        }
         self.timers.closed |= close;
         // The count is asked for only where a page will be read. A document that answered 403
         // is that answer, whatever its scripts would do a few seconds on, and the engine's own
@@ -775,6 +789,7 @@ impl Run<'_> {
                 .is_ok_and(|answer| answer["result"]["value"].as_bool() == Some(true));
         if reason {
             self.net.reloading = true;
+            self.net.moving = Some((String::new(), Instant::now()));
             self.cdp.send("Page.reload", json!({}), &session)?;
         } else {
             self.net.note(format!("{url}: not loaded again"));
@@ -809,6 +824,10 @@ impl Run<'_> {
     /// that began as one ran has no answer yet, the wait goes on past `settle`, to `deferred`
     /// at most. Once that work is done, a page that still does not go quiet has `TIMER_GRACE`
     /// more.
+    ///
+    /// A page whose frame is on its way to another document is not done, and is not asked
+    /// anything: the engine keeps a question until the next document is there. The wait goes on
+    /// until the address has answered, and starts again for the document that comes.
     fn settle(
         &mut self,
         settle: Duration,
@@ -829,7 +848,6 @@ impl Run<'_> {
             }
         };
         loop {
-            let now = Instant::now();
             if let Some(why) = self.net.gone.take() {
                 return Err(Failure::Render(why));
             }
@@ -840,9 +858,18 @@ impl Run<'_> {
                 selector.is_empty() || (found_in.is_some() && found_in == self.net.committed);
             if let Some(url) = self.net.again.take() {
                 self.load_again(&url, found)?;
-                continue;
             }
+            let now = Instant::now();
+            let moving = self.net.moving.as_ref().map(|(_, began)| *began);
             match self.net.loaded {
+                _ if moving.is_some_and(|began| now.duration_since(began) >= LOAD_TIMEOUT) => {
+                    return Err(Failure::Timeout(format!(
+                        "{}: no answer in {} s",
+                        self.net.document_url,
+                        LOAD_TIMEOUT.as_secs()
+                    )));
+                }
+                _ if moving.is_some() => {}
                 Some(at) => {
                     if now >= next_look {
                         if !found {
@@ -1007,6 +1034,7 @@ pub fn read(
         astray: None,
         again: None,
         reloading: false,
+        moving: None,
         reading: false,
         nav_started: Instant::now(),
         last: None,
@@ -1336,12 +1364,13 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
 
     /// The other side of the protocol, scripted: every command the driver sends is handed to
-    /// `react`, which returns the messages the browser would send back. A command that gets none
-    /// is one the browser leaves unanswered for as long as the driver waits.
+    /// `react`, which returns the messages the browser would send back. One with an `after` comes
+    /// that many milliseconds later. A command that gets none is one the browser leaves
+    /// unanswered for as long as the driver waits.
     type React = Box<dyn FnMut(&Value) -> Vec<Value>>;
 
     pub struct Script {
-        queue: VecDeque<String>,
+        queue: VecDeque<(Instant, String)>,
         react: React,
         sent: Arc<Mutex<Vec<Value>>>,
     }
@@ -1366,18 +1395,22 @@ pub mod tests {
         fn send(&mut self, text: &str) -> io::Result<()> {
             let command: Value = serde_json::from_str(text).unwrap();
             for message in (self.react)(&command) {
-                self.queue.push_back(message.to_string());
+                let after = Duration::from_millis(message["after"].as_u64().unwrap_or(0));
+                let due = Instant::now() + after;
+                self.queue.push_back((due, message.to_string()));
             }
             self.sent.lock().unwrap().push(command);
             Ok(())
         }
 
         fn recv(&mut self, until: Instant) -> io::Result<Option<String>> {
-            if let Some(message) = self.queue.pop_front() {
-                return Ok(Some(message));
-            }
-            std::thread::sleep(until.saturating_duration_since(Instant::now()));
-            Ok(None)
+            let next = (0..self.queue.len()).min_by_key(|i| self.queue[*i].0);
+            let due = next.map_or(until, |i| self.queue[i].0.min(until));
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            Ok(next
+                .filter(|i| self.queue[*i].0 <= Instant::now())
+                .and_then(|i| self.queue.remove(i))
+                .map(|(_, message)| message))
         }
     }
 
@@ -1597,6 +1630,10 @@ pub mod tests {
         early: bool,
         /// Whether the n-th document does so by posting a form.
         posts: fn(usize) -> bool,
+        /// How many milliseconds the n-th request for a document takes to be answered.
+        takes: fn(usize) -> u64,
+        /// Whether the answer to the n-th request is one the engine shows no document for.
+        none: fn(usize) -> bool,
         /// Whether the n-th document has the element a selector asks for.
         has_element: fn(usize) -> bool,
         /// Whether the n-th document has a reason to be loaded again.
@@ -1611,6 +1648,8 @@ pub mod tests {
                 after: |_| 0,
                 early: false,
                 posts: |_| false,
+                takes: |_| 0,
+                none: |_| false,
                 has_element: |_| true,
                 has_reason: |_| false,
             }
@@ -1631,6 +1670,14 @@ pub mod tests {
         ]
     }
 
+    /// The end of a request that brings nothing.
+    fn given_up(id: &str) -> Value {
+        event(
+            "Network.loadingFailed",
+            json!({ "requestId": id, "errorText": "net::ERR_ABORTED", "canceled": true }),
+        )
+    }
+
     /// A browser that shows a document for each of those requests that the driver lets through,
     /// and keeps the one it has for each that the driver gives up. The text of the n-th document
     /// is "Document n.".
@@ -1643,13 +1690,27 @@ pub mod tests {
         let mut navigation = None;
         // When the document that is shown loaded, while its timer is still to run.
         let mut loaded: Option<Instant> = None;
+        // When the document the frame is on its way to is there.
+        let mut arrives = Instant::now();
         move |command: &Value| {
+            assert!(
+                command["method"] != "Runtime.evaluate" || arrives <= Instant::now(),
+                "a page was asked something on its way to another document"
+            );
             let id = command["id"].as_u64().unwrap();
             let reply = |result: Value| json!({ "id": id, "result": result });
             let held = command["params"]["requestId"]
                 .as_str()
                 .and_then(|r| r.strip_prefix("f-"))
                 .and_then(|n| n.parse::<usize>().ok());
+            // An answer that takes its time, and the document it brings, come late. So does the
+            // request of a load the driver orders: longer after the order than a page is quiet.
+            let after = match command["method"].as_str() {
+                Some("Fetch.continueRequest") => held.map_or(0, page.takes),
+                Some("Page.reload") => 700,
+                _ => 0,
+            };
+            arrives = arrives.max(Instant::now() + Duration::from_millis(after));
             let mut goes_to = None;
             let mut out = match (command["method"].as_str().unwrap(), held) {
                 ("Page.navigate", _) => {
@@ -1661,6 +1722,9 @@ pub mod tests {
                     goes_to = asked.get(shows - 1).cloned();
                     vec![reply(json!({}))]
                 }
+                ("Fetch.continueRequest", Some(n)) if (page.none)(n) => {
+                    vec![reply(json!({})), given_up(&format!("L{n}"))]
+                }
                 ("Fetch.continueRequest", Some(n)) => {
                     let url = &asked[n - 1];
                     shown += 1;
@@ -1668,7 +1732,7 @@ pub mod tests {
                     if (page.after)(shown) == 0 {
                         goes_to = (page.next)(shown);
                     } else {
-                        loaded = (page.next)(shown).map(|_| Instant::now());
+                        loaded = (page.next)(shown).map(|_| arrives);
                     }
                     let mut out = vec![
                         reply(json!({})),
@@ -1695,13 +1759,9 @@ pub mod tests {
                     }
                     out
                 }
-                ("Fetch.failRequest", Some(n)) => vec![
-                    reply(json!({})),
-                    event(
-                        "Network.loadingFailed",
-                        json!({ "requestId": format!("L{n}"), "errorText": "net::ERR_ABORTED", "canceled": true }),
-                    ),
-                ],
+                ("Fetch.failRequest", Some(n)) => {
+                    vec![reply(json!({})), given_up(&format!("L{n}"))]
+                }
                 ("Runtime.evaluate", _) if is_look(command) => {
                     let due =
                         |at: Instant| at.elapsed() >= Duration::from_millis((page.after)(shown));
@@ -1746,6 +1806,11 @@ pub mod tests {
                     }
                 }
                 out.extend(events);
+                // The engine gives up what the page was still loading.
+                out.push(given_up("S1"));
+            }
+            for message in &mut out {
+                message["after"] = json!(after);
             }
             out
         }
@@ -2913,6 +2978,62 @@ pub mod tests {
             read(&mut cdp, &options("http://example.org/start"), deadline()),
             Err(Failure::Navigation { refused: true, .. })
         ));
+    }
+
+    #[test]
+    fn a_page_on_its_way_to_another_document_is_waited_for() {
+        // The next address takes longer to answer than a page has to go quiet, and longer than
+        // the wait for a timer. The page is asked nothing until the answer is there: the engine
+        // would keep the question, and here it is a failure of the test.
+        for selector in ["", "#ready"] {
+            let (script, sent) = Script::new(moving(Moving {
+                next: |n| (n == 1).then(|| "http://example.org/next".into()),
+                takes: |n| if n == 2 { 1900 } else { 0 },
+                has_element: |n| n == 2,
+                ..Moving::default()
+            }));
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.wait_selector = selector.into();
+            let page = read(&mut cdp, &opts, deadline()).unwrap();
+            assert_eq!(
+                (page.text.as_str(), page.settled),
+                ("Document 2.", "quiet"),
+                "{selector:?}"
+            );
+            assert!(page.waited < Duration::from_secs(1), "{:?}", page.waited);
+            assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+        }
+
+        // An address that brings no document leaves the frame where it is, and that is read.
+        let (script, _) = Script::new(moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/file".into()),
+            takes: |n| if n == 2 { 1000 } else { 0 },
+            none: |n| n == 2,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.final_url.as_str()),
+            ("Document 1.", "http://example.org/start")
+        );
+
+        // An address that does not answer in the time an address has is a timeout.
+        let (script, _) = Script::new(moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/slow".into()),
+            takes: |n| if n == 2 { 60_000 } else { 0 },
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let started = Instant::now();
+        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+            Err(Failure::Timeout(text)) => {
+                assert_eq!(text, "http://example.org/slow: no answer in 2 s")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
