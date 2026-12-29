@@ -186,6 +186,11 @@ struct Net {
     moves: usize,
     /// Where the page wanted to go when it had sent its frame on too often.
     astray: Option<String>,
+    /// The address the page shows and asked for again while it was held for its timers only. The
+    /// request was given up, and the wait has yet to ask the page whether it had a reason.
+    again: Option<String>,
+    /// Whether the wait found a reason: the next request for a document is the driver's own.
+    reloading: bool,
     /// Whether the wait is over: the frame stays where it is while the page is read.
     reading: bool,
     nav_started: Instant,
@@ -300,8 +305,9 @@ enum Verdict {
     Go(Option<String>),
     Skip,
     Refuse(String),
-    /// Do not follow the page's move: the frame stays on the document it shows.
-    Stay(String),
+    /// Do not follow the page's move: the frame stays on the document it shows. The text is for
+    /// the trace, and there is none yet for a move the wait has still to decide on.
+    Stay(Option<String>),
 }
 
 fn judge(url: &str, kind: &str, policy: Policy) -> Verdict {
@@ -363,20 +369,31 @@ impl Run<'_> {
                 // on, unless it is the next hop of a redirect.
                 let later = document && self.net.committed.is_some();
                 let moves = later && params["redirectedRequestId"].as_str().is_none();
+                let ours = moves && std::mem::take(&mut self.net.reloading);
                 self.net.requests += 1;
                 let verdict = match judge(&url, kind, self.policy) {
                     _ if later && self.net.reading => {
-                        Verdict::Stay(format!("{url}: not followed while the page was read"))
+                        Verdict::Stay(Some(format!("{url}: not followed while the page was read")))
                     }
                     Verdict::Go(_) if moves && self.net.moved_enough(&url) => {
                         // A page that only loads itself again is read as it stands. One that
                         // wants to go elsewhere is not at its end.
                         if self.net.shows(&url) {
-                            Verdict::Stay(format!("{url}: not loaded again"))
+                            Verdict::Stay(Some(format!("{url}: not loaded again")))
                         } else {
                             self.net.astray = Some(url.clone());
-                            Verdict::Stay(format!("{url}: not followed"))
+                            Verdict::Stay(Some(format!("{url}: not followed")))
                         }
+                    }
+                    // The page would have been read by now but for its timers. Whether it is
+                    // loaded again depends on what it says, and the engine puts no question to a
+                    // page that is on its way to another document: so its request is given up,
+                    // and the wait asks.
+                    Verdict::Go(_)
+                        if moves && !ours && self.timers.held() && self.net.shows(&url) =>
+                    {
+                        self.net.again = Some(url.clone());
+                        Verdict::Stay(None)
                     }
                     other => other,
                 };
@@ -419,7 +436,9 @@ impl Run<'_> {
                     // A navigation that is given up leaves the document in place. For any other
                     // error the engine would show a page of its own.
                     Verdict::Stay(why) => {
-                        self.net.note(why);
+                        if let Some(why) = why {
+                            self.net.note(why);
+                        }
                         self.cdp.send(
                             "Fetch.failRequest",
                             json!({ "requestId": id, "errorReason": "Aborted" }),
@@ -715,6 +734,31 @@ impl Run<'_> {
         self.timers.fired = fired;
     }
 
+    /// Decides on a page that asked for the address it shows, `url`, while it was held for its
+    /// timers only. It would have been read by now, so it is read as it stands unless it has a
+    /// reason to be loaded again: the element that is waited for is not in it, it shows nothing,
+    /// or it has changed its cookies, by which a page tells the server that it may go on. A page
+    /// that does not answer the question has given no reason.
+    fn load_again(&mut self, url: &str, found: bool) -> Result<(), String> {
+        let session = self.session.clone();
+        let reason = !found
+            || self
+                .call_within(
+                    &session,
+                    "Runtime.evaluate",
+                    json!({ "expression": RELOAD_REASON, "returnByValue": true }),
+                    LOOK_TIMEOUT,
+                )
+                .is_ok_and(|answer| answer["result"]["value"].as_bool() == Some(true));
+        if reason {
+            self.net.reloading = true;
+            self.cdp.send("Page.reload", json!({}), &session)?;
+        } else {
+            self.net.note(format!("{url}: not loaded again"));
+        }
+        Ok(())
+    }
+
     /// How a wait that ends now went, for a page that loaded at `loaded`.
     fn ended(&self, settled: &'static str, selector: &'static str, loaded: Instant) -> Wait {
         let waited = Instant::now().saturating_duration_since(loaded);
@@ -771,6 +815,10 @@ impl Run<'_> {
             }
             let found =
                 selector.is_empty() || (found_in.is_some() && found_in == self.net.committed);
+            if let Some(url) = self.net.again.take() {
+                self.load_again(&url, found)?;
+                continue;
+            }
             match self.net.loaded {
                 Some(at) => {
                     if now >= next_look {
@@ -863,6 +911,10 @@ const TIMERS_LOOK: &str =
 /// The same, closing the count to timers that no counted timer's callback set.
 const TIMERS_CLOSE: &str = "(() => { const t = window.tidedTimers; if (!t) return null; t.open = false; return [t.pending, t.fired]; })()";
 
+/// Whether a page has a reason to be loaded again that the page itself can tell: it shows
+/// nothing, or its cookies are not what they were before its first script ran.
+const RELOAD_REASON: &str = "(() => { const t = window.tidedTimers, b = document.body; return !(b && b.innerText.trim()) || (!!t && document.cookie !== t.cookies); })()";
+
 /// The timer count with its bounds filled in.
 fn timers_script() -> String {
     TIMERS
@@ -927,6 +979,8 @@ pub fn read(
         asked: Vec::new(),
         moves: 0,
         astray: None,
+        again: None,
+        reloading: false,
         reading: false,
         nav_started: Instant::now(),
         last: None,
@@ -1360,14 +1414,20 @@ pub mod tests {
 
     /// Whether a command is one of the driver's looks at the page's timer count.
     pub fn is_look(command: &Value) -> bool {
-        command["method"] == "Runtime.evaluate" && expression(command).contains("tidedTimers")
+        command["method"] == "Runtime.evaluate" && expression(command).contains("t.fired")
+    }
+
+    /// Whether a command asks the page if it has a reason to be loaded again.
+    fn is_question(command: &Value) -> bool {
+        command["method"] == "Runtime.evaluate" && expression(command) == RELOAD_REASON
     }
 
     /// Whether a command asks the page for what it shows: neither a look at the timer count nor
-    /// a look for a selector.
+    /// a look for a selector, nor that question.
     pub fn is_reading(command: &Value) -> bool {
         command["method"] == "Runtime.evaluate"
             && !is_look(command)
+            && !is_question(command)
             && !expression(command).starts_with("!!document.querySelector")
     }
 
@@ -1505,6 +1565,20 @@ pub mod tests {
         after: fn(usize) -> u64,
         /// Whether the n-th document has the element a selector asks for.
         has_element: fn(usize) -> bool,
+        /// Whether the n-th document has a reason to be loaded again.
+        has_reason: fn(usize) -> bool,
+    }
+
+    impl Default for Moving {
+        /// A page that stays where it is.
+        fn default() -> Moving {
+            Moving {
+                next: |_| None,
+                after: |_| 0,
+                has_element: |_| true,
+                has_reason: |_| false,
+            }
+        }
     }
 
     /// The n-th request for a document of the top frame, as the browser reports and holds it.
@@ -1527,7 +1601,9 @@ pub mod tests {
     fn moving(page: Moving) -> impl FnMut(&Value) -> Vec<Value> {
         let mut other = browser(Served::default());
         let mut asked: Vec<String> = Vec::new();
+        // How many documents were shown, and which request the last of them came from.
         let mut shown = 0;
+        let mut shows = 0;
         let mut navigation = None;
         // When the document that is shown loaded, while its timer is still to run.
         let mut loaded: Option<Instant> = None;
@@ -1545,9 +1621,14 @@ pub mod tests {
                     goes_to = command["params"]["url"].as_str().map(str::to_string);
                     vec![]
                 }
+                ("Page.reload", _) => {
+                    goes_to = asked.get(shows - 1).cloned();
+                    vec![reply(json!({}))]
+                }
                 ("Fetch.continueRequest", Some(n)) => {
                     let url = &asked[n - 1];
                     shown += 1;
+                    shows = n;
                     if (page.after)(shown) == 0 {
                         goes_to = (page.next)(shown);
                     } else {
@@ -1608,9 +1689,16 @@ pub mod tests {
                         json!({ "result": { "type": "string", "value": value.to_string() } }),
                     )]
                 }
-                ("Runtime.evaluate", _) => vec![reply(
-                    json!({ "result": { "type": "boolean", "value": (page.has_element)(shown) } }),
-                )],
+                ("Runtime.evaluate", _) => {
+                    let says = if is_question(command) {
+                        page.has_reason
+                    } else {
+                        page.has_element
+                    };
+                    vec![reply(
+                        json!({ "result": { "type": "boolean", "value": says(shown) } }),
+                    )]
+                }
                 _ => other(command),
             };
             if let Some(url) = goes_to {
@@ -2367,7 +2455,7 @@ pub mod tests {
         let (script, sent) = Script::new(moving(Moving {
             next: |n| Some(format!("http://example.org/{n}")),
             after: |_| 700,
-            has_element: |_| true,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         let mut opts = options("http://example.org/start");
@@ -2384,7 +2472,7 @@ pub mod tests {
         let (script, sent) = Script::new(moving(Moving {
             next: |n| (n < 3).then(|| format!("http://example.org/{n}")),
             after: |n| if n == 1 { 0 } else { 700 },
-            has_element: |_| true,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         let page = read(&mut cdp, &opts, deadline()).unwrap();
@@ -2566,6 +2654,7 @@ pub mod tests {
             next: |n| (n == 1).then(|| "http://example.org/next".into()),
             after: |_| 700,
             has_element: |n| n == 1,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         let mut opts = options("http://example.org/start");
@@ -2582,8 +2671,8 @@ pub mod tests {
         // The other way round: the element is on the page the frame ends on.
         let (script, _) = Script::new(moving(Moving {
             next: |n| (n == 1).then(|| "http://example.org/next".into()),
-            after: |_| 0,
             has_element: |n| n == 2,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         let page = read(&mut cdp, &opts, deadline()).unwrap();
@@ -2716,8 +2805,7 @@ pub mod tests {
     fn a_page_that_goes_on_loading_itself_again_is_read_as_it_stands() {
         let (script, sent) = Script::new(moving(Moving {
             next: |_| Some("http://example.org/start".into()),
-            after: |_| 0,
-            has_element: |_| true,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
@@ -2736,12 +2824,77 @@ pub mod tests {
     }
 
     #[test]
+    fn a_page_held_for_its_timers_is_loaded_again_only_for_a_reason() {
+        // The page goes quiet, and 700 ms after it loaded a timer loads it again.
+        let again = || Moving {
+            next: |_| Some("http://example.org/start".into()),
+            after: |_| 700,
+            ..Moving::default()
+        };
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(8);
+
+        // It is read as it stands, and is not waited for any longer than its timer.
+        let (script, sent) = Script::new(moving(again()));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.settled, page.deferred),
+            ("Document 1.", "quiet", "done")
+        );
+        assert_eq!(page.refused, ["http://example.org/start: not loaded again"]);
+        assert!(page.waited < Duration::from_secs(4), "{:?}", page.waited);
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (1, 1));
+        assert!(sent_with(&commands, "Page.reload").is_empty());
+        // The page's own request is given up before the page is asked: the engine keeps a
+        // question to a page that is on its way elsewhere until it has arrived.
+        let given_up = commands
+            .iter()
+            .position(|c| c["method"] == "Fetch.failRequest");
+        let asked = commands.iter().position(is_question);
+        assert!(
+            given_up.is_some() && given_up < asked,
+            "{given_up:?} {asked:?}"
+        );
+        drop(commands);
+
+        // With a reason it is loaded once more, by the driver, and the document that comes is
+        // read when it is quiet.
+        let (script, sent) = Script::new(moving(Moving {
+            has_reason: |_| true,
+            ..again()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        assert_eq!(documents(&sent.lock().unwrap()), (2, 1));
+
+        // An element that is waited for and is not there is a reason, and the page is not asked
+        // for another.
+        let (script, sent) = Script::new(moving(Moving {
+            has_element: |n| n == 2,
+            ..again()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        opts.wait_selector = "#results".into();
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.selector),
+            ("Document 2.", "found")
+        );
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (2, 1));
+        assert!(!commands.iter().any(is_question));
+    }
+
+    #[test]
     fn a_page_that_keeps_sending_its_frame_on_is_a_failure() {
         // A new address every time: the first document and five moves.
         let (script, sent) = Script::new(moving(Moving {
             next: |n| Some(format!("http://example.org/{n}")),
-            after: |_| 0,
-            has_element: |_| true,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         match read(&mut cdp, &options("http://example.org/start"), deadline()) {
@@ -2762,8 +2915,7 @@ pub mod tests {
                     "http://example.org/start".into()
                 })
             },
-            after: |_| 0,
-            has_element: |_| true,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         match read(&mut cdp, &options("http://example.org/start"), deadline()) {
@@ -2775,8 +2927,7 @@ pub mod tests {
         // Five moves that come to an end are followed to it.
         let (script, sent) = Script::new(moving(Moving {
             next: |n| (n <= MAX_MOVES).then(|| format!("http://example.org/{n}")),
-            after: |_| 0,
-            has_element: |_| true,
+            ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();

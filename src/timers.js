@@ -16,10 +16,15 @@
   // Taken here, before a page can replace it. What follows calls nothing else that a page can
   // have replaced since: no method of a function, an array or a set.
   const call = Reflect.apply;
+  // The page's cookies before its first script ran, or none where it may not read them.
+  let cookies = '';
+  try {
+    cookies = document.cookie;
+  } catch (_) {}
   // pending: counted timers still to run. fired: counted timers that have run. open: whether a
   // timer set outside the callback of a counted one is still counted; the driver sets it to
   // false once the page has gone quiet.
-  const state = { pending: 0, fired: 0, open: true };
+  const state = { pending: 0, fired: 0, open: true, cookies };
   // The ids of the counted timers that are still to run, and how many they are.
   const counted = Object.create(null);
   let pending = 0;
