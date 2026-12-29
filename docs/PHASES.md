@@ -17,7 +17,7 @@ date until it is done.
 ```yaml
 schema: phases/v1
 current_phase: M1
-updated: 2026-12-26
+updated: 2026-12-28
 updated_by: veronaimars
 phases:
   - id: M0
@@ -56,13 +56,22 @@ phases:
           - id: M0.1-d6
             done: true
             desc: docs/design/m0-review.md records the independent review of the first build (one blocker, five major and two minor findings), the change made for each and the check that holds it
+          - id: M0.1-d7
+            done: true
+            desc: the wait after the load event counts the one-shot timers a page set while it started, within fixed bounds and in plain sight, so that a page that loads its body from a timer is read with the body (§5.5); the trace says how the wait ended and what it waited for
+          - id: M0.1-d8
+            done: true
+            desc: a selector that is waited for and is not in the page when the wait ends is answered as a `timeout` failure, and one the engine does not take as `invalid_request` before the site is asked for anything (§5.1, §5.5)
+          - id: M0.1-d9
+            done: true
+            desc: a page that sends its frame on is followed within fixed bounds, five moves in a fetch and no address a third time, and its frame stays in place while it is read (§5.5)
       - id: M0.2
         title: gate — the driver alone, with a real browser
         status: done
         acceptance:
           - id: M0.2-a1
             met: true
-            check: "`sh hack/acceptance/m0.sh` starts a loopback site and a canary listener, runs the release build of the driver as the keeper does (no HOME, its own scratch directory) for 32 cases, and prints `m0: PASS`: text and status, a script-built page, a package read twice to the same bytes, links, redirects, 4xx and 5xx as status with no content, redirects to private and metadata addresses refused, a move by script followed, worker requests held, a host no held request named never reached with its control, byte limits, typed failures, a frame sent to an address that does not load answered as a failure, hidden text left out of table cells and preformatted text, half a character in a page's text, a tree too deep to walk, an answer when standard error is closed, loopback refused outside tests, the keeper's user agent on every request the site served, and no browser or profile left after a normal end, SIGTERM, a kill of the driver, a kill of its process group and a driver gone before the supervisor's first line"
+            check: "`sh hack/acceptance/m0.sh` starts a loopback site and a canary listener, runs the release build of the driver as the keeper does (no HOME, its own scratch directory) for 40 cases, and prints `m0: PASS`: text and status, a script-built page, a body that a timer brings read with no wait named, a slow answer to a timer's request waited for, one that does not come given up after 10 s, a line of timers and a repeating timer that do not hold the wait, the bounds of the timer count as the page itself reads them, a selector that never appears answered as a timeout, a package read twice to the same bytes, links, redirects, 4xx and 5xx as status with no content, redirects to private and metadata addresses refused, a move by script followed, a page that goes on loading itself again asked for twice and read, a page that keeps sending its frame on answered as a failure, worker requests held, a host no held request named never reached with its control, byte limits, typed failures, a frame sent to an address that does not load answered as a failure, hidden text left out of table cells and preformatted text, half a character in a page's text, a tree too deep to walk, an answer when standard error is closed, loopback refused outside tests, the keeper's user agent on every request the site served, and no browser or profile left after a normal end, SIGTERM, a kill of the driver, a kill of its process group and a driver gone before the supervisor's first line"
             method: e2e
       - id: M0.3
         title: gate — the driver under a keeper
@@ -70,7 +79,7 @@ phases:
         acceptance:
           - id: M0.3-a1
             met: true
-            check: "`TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` prints `m0_keeper: PASS`: a one-shot `tided fetch <url> -driver browser -json` is fetched with status 200; 403, 404, 429, a redirect to a private address and a PDF come out typed with the keeper's next step; three kept modules (text, package, selector wait) are stored and read back; a forced second sync stores no new version; no browser or scratch file is left"
+            check: "`TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` prints `m0_keeper: PASS`: a one-shot `tided fetch <url> -driver browser -json` is fetched with status 200; a page that loads its body from a timer is fetched with the body; 403, 404, 429, a redirect to a private address and a PDF come out typed with the keeper's next step; a selector that never appears and one the browser does not take come out as failures with the keeper's next step; three kept modules (text, package, selector wait) are stored and read back; a forced second sync stores no new version; no browser or scratch file is left"
             method: e2e
   - id: M1
     title: A second platform and a second engine
