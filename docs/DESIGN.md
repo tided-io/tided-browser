@@ -634,6 +634,8 @@ Settled:
 - A page's moves are followed within fixed bounds: five in a fetch, and no address is loaded a
   third time.
 - No feature works around a refusal by a site.
+- The keeper's `-auto` starts this driver before its other browser drivers to read the text of a
+  page (`tided-io/tided`, `docs/design/typed-fetch-results.md` §3.6; keepers after `v0.1.0-rc.2`).
 
 Open, with the phase that settles each:
 
@@ -644,5 +646,4 @@ Open, with the phase that settles each:
 | Reaching the web through an operator's upstream proxy (the guard proxy connects directly today) | Use behind a corporate proxy | M1 |
 | A WebSocket or a service worker to a host no page request named (refused today) | Pages that load data only that way read without it | M1 |
 | Windows (process groups and pipes differ) | A third platform | after M2 |
-| Where `-auto` places this driver among the keeper's browser drivers (last today) | Which driver a default install starts | `tided-io/tided` |
 | What `tided-driver-cdp` and `tided-driver-playwright` answer when a selector never appears (the page, today: reported from `drivers/cdp/cdp.go` and `drivers/playwright/lib.mjs` at `52d35c7`) | One answer to one request, whichever driver ran | `tided-io/tided-plugins` |
