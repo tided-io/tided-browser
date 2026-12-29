@@ -16,8 +16,8 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a selector that is waited for is looked for, and the page's timers looked at.
 const PROBE_EVERY: Duration = Duration::from_millis(100);
-/// How long a look at the page's timers may take to be answered. A page whose scripts keep it
-/// busy for longer is taken to be as it was at the last look.
+/// How long a page may take to answer a question of the wait. A page whose scripts keep it busy
+/// for longer is taken to be as it was at the last look.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(1);
 /// A timer of the page is counted when its delay is at least `TIMER_FLOOR`, the quiet period: a
 /// shorter one runs inside the quiet period that follows whatever set it.
@@ -672,9 +672,12 @@ impl Run<'_> {
             "!!Document.prototype.querySelector.call(document, {})",
             Value::String(selector.to_string())
         );
-        let Ok(answer) = self.call(
+        let session = self.session.clone();
+        let Ok(answer) = self.call_within(
+            &session,
             "Runtime.evaluate",
             json!({ "expression": expression, "returnByValue": true }),
+            LOOK_TIMEOUT,
         ) else {
             return Ok(false);
         };
@@ -2567,6 +2570,26 @@ pub mod tests {
             "{:?}",
             page.waited
         );
+
+        // The question for a selector has the same limit.
+        let mut inner = browser(Served::default());
+        let mut navigated = false;
+        let (script, _) = Script::new(move |command: &Value| {
+            navigated |= command["method"] == "Page.navigate";
+            if navigated && is_probe(command) {
+                return vec![];
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/busy");
+        opts.wait_selector = "#ready".into();
+        let started = Instant::now();
+        assert!(matches!(
+            read(&mut cdp, &opts, deadline()),
+            Err(Failure::Timeout(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
