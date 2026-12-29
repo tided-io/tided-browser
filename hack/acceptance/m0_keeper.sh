@@ -94,6 +94,17 @@ refusal /toprivate outcome=failed_permanent reason=redirect_refused next=stop
 refusal /paper.pdf outcome=failed_permanent reason=content_type_mismatch
 echo "PASS  refusals come out of the keeper typed, with the next step"
 
+# A selector that is not in the page when the wait ends, and one the browser does not take as a
+# selector: neither comes out of the keeper as a fetched page.
+unmatched() {
+  selector=${1}; shift
+  if "$T" fetch "$SITE/static.html" -driver browser -wait-selector "$selector" -render-wait 600ms -json >"$WORK/r.json" 2>/dev/null; then fail "a page with nothing that matches $selector was reported as fetched"; fi
+  want "$WORK/r.json" driver=browser "$@" || fail "selector $selector"
+}
+unmatched '#never' outcome=failed_retryable reason=timeout next=retry
+unmatched 'p[' outcome=failed_config reason=invalid_request next=fix_config
+echo "PASS  a selector that never appears comes out of the keeper as a failure, with the next step"
+
 # 3. Kept modules: a page, a package and a page with a selector to wait for.
 mkdir "$WORK/proj"
 cat >"$WORK/proj/tided.toml" <<TOML

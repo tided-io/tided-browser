@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -230,6 +231,13 @@ def _():
     eq((a.get("final_url"), a.text()), (SITE + "/static.html", STATIC_TEXT), "moved from a timer")
 
 
+def loads(path, request):
+    """What the driver answered for a page, and how often the site was asked for that page."""
+    before = hits()["paths"].get(path, 0)
+    a = run(dict(request, source=path + request.pop("query", "")))
+    return a, hits()["paths"].get(path, 0) - before
+
+
 @case("a page that sends the frame to an address that does not load is a failure, never content")
 def _():
     # The engine shows a page of its own for an address it could not load. That page is no
@@ -446,6 +454,30 @@ def _():
     a = run({"source": "/timer.html", "wait_selector": "#notice"})
     fetched(a)
     eq((a.text(), a.trace.get("selector")), (NOTICE_TEXT, "found"), "found behind a timer")
+
+
+@case("a selector that never appears is a timeout, never a page")
+def _():
+    a = run({"source": "/late.html", "render_wait_ms": 600, "wait_selector": "#never"})
+    failed(a, "failed_retryable", "timeout")
+    assert re.search(r'nothing matched the selector "#never" in the \d+\.\d s waited', a.get("error")), a.get("error")
+    # The trace still says what the run saw: which browser, how the wait ended, what was asked.
+    eq((a.trace.get("selector"), a.trace["settled"]), ("missing", "settle_time"), "trace")
+    assert a.trace["browser"] and a.trace["requests"] >= 1 and 600 <= a.trace["waited_ms"] < 2000, a.trace
+    # With no wait named, a page with nothing still to come has the 3 s a page has to go quiet.
+    a = run({"source": "/static.html", "wait_selector": "#never"})
+    failed(a, "failed_retryable", "timeout")
+    assert 3000 <= a.trace["waited_ms"] < 4500, a.trace["waited_ms"]
+    # A selector the browser does not take can never match. That is the caller's to put right,
+    # so it is not a failure to try again, and it is said before the site is asked for anything.
+    a, n = loads("/missing", {"wait_selector": "p["})
+    failed(a, "failed_config", "invalid_request")
+    assert '"p["' in a.get("error"), a.get("error")
+    eq((n, a.trace["requests"], a.get("status", 0)), (0, 0, 0), "requests of the site")
+    # A refusal by the site is still its status.
+    a = run({"source": "/missing", "render_wait_ms": 600, "wait_selector": "#never"})
+    failed(a, status=404)
+    eq(a.get("outcome", ""), "", "the keeper classes a status")
 
 
 @case("images, media and fonts are not fetched")
