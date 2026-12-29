@@ -3,7 +3,7 @@
   // the one-shot timers the page has set and not yet run, so that the driver can tell a page
   // that is done from one that has put work off. A timer runs when and as it would without the
   // count, and the count is not hidden: it is the page's to read at window.tidedTimers.
-  if (window.top !== window || window.tidedTimers) return;
+  if (window.top !== window) return;
   // A timer shorter than FLOOR or longer than CAP (milliseconds) is not counted. A timer set by
   // the callback of a counted one is counted DEPTH levels down, while the delays down the chain
   // add up to no more than CAP. Repeating timers are never counted.
