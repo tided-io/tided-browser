@@ -265,6 +265,7 @@ def _():
     fetched(a)
     eq((n, a.text(), a.trace["refused"]), (2, "Tide report.\nLoad 2.\n", [SITE + "/reload.html: not loaded again"]), "at once")
     # From a timer that is waited for: the page had gone quiet before, and is read as it stands.
+    # The cookie it came with is no reason to load it again.
     a, n = loads("/reloadslow.html", {})
     fetched(a)
     eq((n, a.text(), a.trace["refused"]), (1, "Tide report.\nLoad 1.\n", [SITE + "/reloadslow.html: not loaded again"]), "from a timer")

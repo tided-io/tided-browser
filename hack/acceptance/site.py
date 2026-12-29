@@ -400,8 +400,13 @@ PAGES = {
     "/unicode.html": ("text/html; charset=utf-8", "<!DOCTYPE html><title>Tid\u00e9</title><p>" + ("\u6f6e\u6c50\u8868 " * 400) + "</p>"),
 }
 
-# Pages the engine may keep as they are left, to show them again when a script goes back.
-KEPT = ("/forth.html", "/return.html")
+# Pages the engine may keep as they are left, to show them again when a script goes back; and one
+# that comes with a cookie.
+HEADERS = {
+    "/forth.html": {"Cache-Control": "no-cache"},
+    "/return.html": {"Cache-Control": "no-cache"},
+    "/reloadslow.html": {"Set-Cookie": "visit=1"},
+}
 
 REFUSALS = {
     "/missing": (404, "<!DOCTYPE html><title>Not found</title><h1>Not here</h1>", {}),
@@ -458,7 +463,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         agent = self.count(path)
         if path in PAGES:
             ctype, body = PAGES[path]
-            return self.send(200, ctype, body, {"Cache-Control": "no-cache"} if path in KEPT else None)
+            return self.send(200, ctype, body, HEADERS.get(path))
         if path == "/zone.html":
             # A first visit is sent to the same address with a cookie. The page then notes the
             # reader's time zone in another one and loads itself again.
