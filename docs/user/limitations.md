@@ -45,10 +45,16 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   starts ([contract.md](contract.md#the-wait)). Content that comes from a timer of more than
   5 s, from a timer in a frame or a worker, from a handler given as text, from
   `requestAnimationFrame` or `requestIdleCallback`, on scroll or on a click is read only when it
-  is there as the page goes quiet. Name a `wait_selector` and a `render_wait` for such a page.
-- **A page is followed five times when it sends its frame on, and to no address a third time.**
-  One that goes on loading itself again is read as it stands after the second load; one that
-  keeps going elsewhere is `redirect_refused`. The two numbers cannot be set.
+  is there as the page goes quiet. Name a `wait_selector` and a `render_wait` for such a page. The
+  same goes for a timer that runs before the page has loaded, when what it asks for takes more
+  than 3 s to come.
+- **A page is followed five times when it sends its frame on, and no address is loaded a third
+  time.** One that goes on loading itself again is read as it stands after the second load; one
+  that asks for the next load before it has loaded, or keeps going elsewhere, is
+  `redirect_refused`. The two numbers cannot be set.
+- **A page that goes from one document it made up to the next is not bounded by those numbers.**
+  Such a document (`blob:`) asks no site for anything and comes with no request the driver could
+  count. The fetch ends as `timeout` when its time is over: 78 s, with no wait named.
 - **A page that says "please wait" and loads itself again from a timer can be read as that.** The
   driver loads a quiet page a second time only when it has a reason to
   ([contract.md](contract.md#answer)), and one reason is that the page's cookies have changed. A
@@ -75,7 +81,7 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   no timer takes about one second, half of it the wait for the page to go quiet.
 - A page that sets a timer of 0.5 s to 5 s while it starts is read after that timer has run,
   whatever the timer does. On the same machine a page with a clock that sets a timer every
-  second took 3.0 s where it had taken 1.0 s, and a page that shows a notice 1.5 s in took 2.5 s
+  second took 3.1 s where it had taken 1.0 s, and a page that shows a notice 1.5 s in took 2.5 s
   where it had taken 1.0 s without the notice.
 - A page that never goes quiet (a poller, a live feed) is read when the wait runs out: 3 s, or
   2 s after the work of its timers was last seen when that is later, and 10 s at most, unless
