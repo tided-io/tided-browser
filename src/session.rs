@@ -248,6 +248,8 @@ struct Timers {
     pending: bool,
     /// How many counted timers had run at the last look.
     fired: u64,
+    /// The name the document gave itself at the last look.
+    document: Value,
     /// The requests that began as a counted timer ran and have no answer yet. The driver takes
     /// them for what the timer's callback asked for; the time they began is all it has to go by.
     owed: HashSet<String>,
@@ -725,11 +727,14 @@ impl Run<'_> {
         if self.timers.spent || !self.readable() {
             return;
         }
-        let expression = if self.timers.closed {
-            TIMERS_CLOSE
+        // The engine keeps a look at a page that is about to leave, and the next document runs
+        // it. So the count to close is named: that of the document that was looked at before.
+        let closes = if self.timers.closed {
+            self.timers.document.to_string()
         } else {
-            TIMERS_LOOK
+            "null".into()
         };
+        let expression = TIMERS_LOOK.replace("__CLOSES__", &closes);
         let document = self.net.committed.clone();
         let session = self.session.clone();
         let Ok(answer) = self.call_within(
@@ -740,7 +745,8 @@ impl Run<'_> {
         ) else {
             return;
         };
-        // An answer that crossed the frame's move to another document is not the new one's.
+        // Another document has taken the frame meanwhile and answered in place of the one that
+        // was asked. Whether it is to be asked at all has still to be decided.
         if self.net.committed != document {
             return;
         }
@@ -769,6 +775,7 @@ impl Run<'_> {
         self.timers.looked_at = Some(now);
         self.timers.pending = pending;
         self.timers.fired = fired;
+        self.timers.document = count[2].clone();
     }
 
     /// Decides on a page that asked for the address it shows, `url`, while it was held for its
@@ -960,11 +967,10 @@ impl Run<'_> {
 /// there: the count is at `window.tidedTimers`.
 const TIMERS: &str = include_str!("timers.js");
 
-/// The count as the page keeps it: timers still to run, timers that have run.
-const TIMERS_LOOK: &str =
-    "(() => { const t = window.tidedTimers; return t ? [t.pending, t.fired] : null; })()";
-/// The same, closing the count to timers that no counted timer's callback set.
-const TIMERS_CLOSE: &str = "(() => { const t = window.tidedTimers; if (!t) return null; t.open = false; return [t.pending, t.fired]; })()";
+/// The count as the page keeps it: timers still to run, timers that have run, and the name of the
+/// document. When that is the one named here, the count is closed to timers that no counted
+/// timer's callback set.
+const TIMERS_LOOK: &str = "(() => { const t = window.tidedTimers; if (!t) return null; if (t.started === __CLOSES__) t.open = false; return [t.pending, t.fired, t.started]; })()";
 
 /// Whether a page has a reason to be loaded again that the page itself can tell: it shows
 /// nothing, or its cookies are not what they were before its first script ran.
@@ -1480,6 +1486,11 @@ pub mod tests {
         command["method"] == "Runtime.evaluate" && expression(command).contains("t.fired")
     }
 
+    /// Whether a look closes the count of the document that is called `name`.
+    fn closes(look: &str, name: &str) -> bool {
+        look.contains(&format!("if (t.started === \"{name}\") t.open = false;"))
+    }
+
     /// Whether a command looks for a selector.
     fn is_probe(command: &Value) -> bool {
         command["method"] == "Runtime.evaluate" && expression(command).contains(".querySelector.")
@@ -1569,7 +1580,7 @@ pub mod tests {
                         }
                     }
                     let fired = ran.iter().filter(|ran| **ran).count();
-                    out.push(reply(json!({ "result": { "type": "object", "value": [ran.len() - fired, fired] } })));
+                    out.push(reply(json!({ "result": { "type": "object", "value": [ran.len() - fired, fired, "D1"] } })));
                     out
                 }
                 "Runtime.evaluate" => {
@@ -1628,9 +1639,11 @@ pub mod tests {
         next: fn(usize) -> Option<String>,
         /// How many milliseconds after it loaded it does so: from a timer the driver counts, or
         /// as it loads when this is 0. `AT_CLOSE` is a page whose timer has run and that is
-        /// sent on by something else, at the moment the driver closes its count. The engine
-        /// then keeps that look, and the next document answers it.
+        /// sent on by something else, at the moment the driver closes its count.
         after: fn(usize) -> u64,
+        /// Whether the look at that moment comes too late for the page: the engine keeps it, and
+        /// the next document answers it.
+        keeps: bool,
         /// Whether it does so before it has loaded. The engine then sends no load event for it.
         early: bool,
         /// Whether the n-th document does so by posting a form.
@@ -1653,6 +1666,7 @@ pub mod tests {
             Moving {
                 next: |_| None,
                 after: |_| 0,
+                keeps: false,
                 early: false,
                 posts: |_| false,
                 takes: |_| 0,
@@ -1761,7 +1775,7 @@ pub mod tests {
                     }));
                     looked = 0;
                     out.extend(kept.take().map(|id| {
-                        json!({ "id": id, "result": { "result": { "type": "object", "value": [loaded.is_some() as u8, 0] } } })
+                        json!({ "id": id, "result": { "result": { "type": "object", "value": [u8::from(loaded.is_some()), 0, format!("D{shown}")] } } })
                     }));
                     out.push(event(
                         "Network.loadingFinished",
@@ -1781,22 +1795,26 @@ pub mod tests {
                     looked += 1;
                     let count = match loaded {
                         Some(_) if after == AT_CLOSE => {
-                            if expression(command).contains("t.open = false") {
-                                loaded = None;
+                            if closes(expression(command), &format!("D{shown}")) {
                                 goes_to = (page.next)(shown);
-                                kept = Some(json!(id));
                             }
                             [0, u8::from(looked > 1)]
                         }
                         Some(at) if at.elapsed() >= Duration::from_millis(after) => {
-                            loaded = None;
                             goes_to = (page.next)(shown);
                             [0, 1]
                         }
                         Some(_) => [1, 0],
                         None => [0, 0],
                     };
-                    let answer = reply(json!({ "result": { "type": "object", "value": count } }));
+                    let [pending, fired] = count;
+                    let answer = reply(
+                        json!({ "result": { "type": "object", "value": [pending, fired, format!("D{shown}")] } }),
+                    );
+                    if goes_to.is_some() {
+                        loaded = None;
+                        kept = page.keeps.then(|| json!(id));
+                    }
                     if kept.is_some() {
                         vec![]
                     } else {
@@ -2407,13 +2425,17 @@ pub mod tests {
             page.deferred_for
         );
         // The count was closed to new timers once the page had first gone quiet, and not before.
+        // It was closed by the name the document had given itself: the engine can hand a look on
+        // to the next document, and the count of that one must stay open.
         let sent = sent.lock().unwrap();
         let looks = looks(&sent);
-        let closing = looks.iter().position(|l| l.contains("t.open = false"));
+        let closing = looks.iter().position(|l| closes(l, "D1"));
         assert!(
-            closing.is_some_and(
-                |at| at >= 1 && looks[at..].iter().all(|l| l.contains("t.open = false"))
-            ),
+            closing.is_some_and(|at| {
+                at >= 1
+                    && looks[..at].iter().all(|l| l.contains("=== null) t.open"))
+                    && looks[at..].iter().all(|l| closes(l, "D1"))
+            }),
             "{looks:?}"
         );
     }
@@ -2631,21 +2653,25 @@ pub mod tests {
     #[test]
     fn the_timers_of_one_document_are_waited_for_in_a_fetch() {
         // Every document sends the frame on from a timer. The first is waited for; the second is
-        // read when it is quiet, before its timer runs.
-        let (script, sent) = Script::new(moving(Moving {
-            next: |n| Some(format!("http://example.org/{n}")),
-            after: |_| 700,
-            ..Moving::default()
-        }));
-        let mut cdp = Cdp::new(Box::new(script));
+        // read when it is quiet, before its timer runs. A look at the first that the second
+        // answers changes nothing about that.
         let mut opts = options("http://example.org/start");
         opts.deferred = Duration::from_secs(8);
-        let page = read(&mut cdp, &opts, deadline()).unwrap();
-        assert_eq!(
-            (page.text.as_str(), page.settled, page.deferred),
-            ("Document 2.", "quiet", "")
-        );
-        assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+        for keeps in [false, true] {
+            let (script, sent) = Script::new(moving(Moving {
+                next: |n| Some(format!("http://example.org/{n}")),
+                after: |_| 700,
+                keeps,
+                ..Moving::default()
+            }));
+            let mut cdp = Cdp::new(Box::new(script));
+            let page = read(&mut cdp, &opts, deadline()).unwrap();
+            assert_eq!(
+                (page.text.as_str(), page.settled, page.deferred),
+                ("Document 2.", "quiet", "")
+            );
+            assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+        }
 
         // A document that does not hold the wait leaves it to the next: the first sends the
         // frame on as it loads, and the second from a timer, to a third.
@@ -2664,6 +2690,7 @@ pub mod tests {
         let (script, sent) = Script::new(moving(Moving {
             next: |n| (n < 3).then(|| format!("http://example.org/{n}")),
             after: |n| if n == 1 { AT_CLOSE } else { 700 },
+            keeps: true,
             ..Moving::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
@@ -3242,7 +3269,7 @@ pub mod tests {
                 ];
             }
             let mut out = inner(command);
-            if is_look(command) && expression(command).contains("t.open = false") {
+            if is_look(command) && closes(expression(command), "D1") {
                 asked += 1;
                 if asked > 1 {
                     out.splice(0..0, document_request(asked, "http://example.org/start"));

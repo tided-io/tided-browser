@@ -23,8 +23,10 @@
   } catch (_) {}
   // pending: counted timers still to run. fired: counted timers that have run. open: whether a
   // timer set outside the callback of a counted one is still counted; the driver sets it to
-  // false once the page has gone quiet.
-  const state = { pending: 0, fired: 0, open: true, cookies };
+  // false once the page has gone quiet. started: when this document began, which tells it from
+  // the one before it and the one after.
+  const started = String(performance.timeOrigin);
+  const state = { pending: 0, fired: 0, open: true, cookies, started };
   // The ids of the counted timers that are still to run, and how many they are.
   const counted = Object.create(null);
   let pending = 0;
