@@ -4,6 +4,18 @@
   // and the size of the rendered HTML. Runs in a world of its own and returns one JSON string.
   const MAX = __MAX__;
   const WANT_HTML = __HTML__;
+  // A form puts its controls in front of its own properties: with a control named "hidden" in it,
+  // form.hidden is that control. What a node is and holds is therefore asked of the prototypes,
+  // which no name on a page reaches.
+  const ask = (type, property) => {
+    const { get } = Object.getOwnPropertyDescriptor(type.prototype, property);
+    return (node) => get.call(node);
+  };
+  const kindOf = ask(Node, 'nodeType');
+  const childrenOf = ask(Node, 'childNodes');
+  const nameOf = ask(Element, 'localName');
+  const shadowOf = ask(Element, 'shadowRoot');
+  const attribute = (el, name) => Element.prototype.getAttribute.call(el, name);
   // What the keeper's own page shape leaves out (head, nav, footer, aside, scripts, styles), and
   // what has no text of its own.
   const SKIP = new Set(['script', 'style', 'noscript', 'template', 'svg', 'canvas', 'iframe', 'object', 'embed', 'head',
@@ -60,25 +72,26 @@
     prefix = '';
   };
   const hidden = (el) => {
-    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+    if (el instanceof HTMLElement && attribute(el, 'hidden') !== null) return true;
+    if (attribute(el, 'aria-hidden') === 'true') return true;
     const style = getComputedStyle(el);
     return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
   };
-  const kids = (node) => (node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes);
+  const kids = (node) => childrenOf(shadowOf(node) || node);
 
   // Preformatted text keeps its spaces and line breaks. What is hidden in it, a gutter of line
   // numbers for one, is left out as anywhere else.
   const preText = (node) => {
     let out = '';
     const walk = (n, at) => {
-      if (n.nodeType === 3) { out += n.nodeValue; return; }
-      if (n.nodeType !== 1) return;
-      if (SKIP.has(n.localName) || hidden(n)) return;
-      if (n.localName === 'br') { out += '\n'; return; }
+      if (kindOf(n) === 3) { out += n.nodeValue; return; }
+      if (kindOf(n) !== 1) return;
+      if (SKIP.has(nameOf(n)) || hidden(n)) return;
+      if (nameOf(n) === 'br') { out += '\n'; return; }
       if (at >= MAX_DEPTH) { deep = true; return; }
-      for (const child of n.childNodes) walk(child, at + 1);
+      for (const child of childrenOf(n)) walk(child, at + 1);
     };
-    for (const child of node.childNodes) walk(child, level);
+    for (const child of childrenOf(node)) walk(child, level);
     return out;
   };
 
@@ -140,9 +153,9 @@
 
   const visit = (node) => {
     if (cut) return;
-    if (node.nodeType === 3) { line += node.nodeValue; return; }
-    if (node.nodeType !== 1) return;
-    const tag = node.localName;
+    if (kindOf(node) === 3) { line += node.nodeValue; return; }
+    if (kindOf(node) !== 1) return;
+    const tag = nameOf(node);
     if (SKIP.has(tag) || hidden(node)) return;
     if (level >= MAX_DEPTH) { deep = true; return; }
     level += 1;
