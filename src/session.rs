@@ -707,9 +707,14 @@ impl Run<'_> {
             .ok()
     }
 
-    /// Whether an element matches the selector now. An error says that the engine does not take
-    /// the selector. Each of the two commands this takes may be answered for as long as `limit`.
-    fn selector_is_there(&mut self, selector: &str, limit: Duration) -> Result<bool, Failure> {
+    /// Whether an element matches the selector now, or nothing when the page does not say. An
+    /// error says that the engine does not take the selector. Each of the two commands this takes
+    /// may be answered for as long as `limit`.
+    fn selector_is_there(
+        &mut self,
+        selector: &str,
+        limit: Duration,
+    ) -> Result<Option<bool>, Failure> {
         // `document.querySelector` is the page's own form where a form has that name, in every
         // world.
         let expression = format!(
@@ -718,7 +723,7 @@ impl Run<'_> {
         );
         let world = self.world(limit);
         let Some(answer) = world.and_then(|world| self.ask(&expression, Some(world), limit)) else {
-            return Ok(false);
+            return Ok(None);
         };
         if answer.get("exceptionDetails").is_some() {
             return Err(Failure::Selector(format!(
@@ -726,7 +731,7 @@ impl Run<'_> {
                 shown(selector)
             )));
         }
-        Ok(answer["result"]["value"].as_bool() == Some(true))
+        Ok(Some(answer["result"]["value"].as_bool() == Some(true)))
     }
 
     /// Whether the document the frame shows is one a server answered for without refusing: the
@@ -826,7 +831,7 @@ impl Run<'_> {
             return true;
         }
         let there = self.selector_is_there(selector, CALL_TIMEOUT);
-        *found_in = document.clone().filter(|_| there.unwrap_or(false));
+        *found_in = document.clone().filter(|_| matches!(there, Ok(Some(true))));
         let net = &self.net;
         net.committed == document
             && net.moving.is_none()
@@ -922,10 +927,8 @@ impl Run<'_> {
                             // The selector was tried on the empty page: an error here is no
                             // word on it.
                             let document = self.net.committed.clone();
-                            if self
-                                .selector_is_there(selector, LOOK_TIMEOUT)
-                                .unwrap_or(false)
-                            {
+                            let there = self.selector_is_there(selector, LOOK_TIMEOUT);
+                            if matches!(there, Ok(Some(true))) {
                                 found_in = document;
                             }
                         }
@@ -1169,9 +1172,10 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
     )?;
 
     // A selector the engine does not take can never match, and the empty page the browser starts
-    // on tells: the site is asked for nothing.
+    // on tells: the site is asked for nothing. A browser that does not say has said nothing for it.
     if !opts.wait_selector.is_empty() {
-        run.selector_is_there(&opts.wait_selector, LOOK_TIMEOUT)?;
+        let said = run.selector_is_there(&opts.wait_selector, CALL_TIMEOUT)?;
+        said.ok_or_else(|| "the browser did not answer on its empty page".to_string())?;
     }
 
     run.net.nav_started = Instant::now();
@@ -3365,6 +3369,29 @@ pub mod tests {
         // It is said before the site is asked for anything, and without the wait.
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(sent_with(&sent.lock().unwrap(), "Page.navigate").is_empty());
+
+        // A browser that is slow to say so has the time any command has, and one that does not
+        // answer at all has not taken the selector.
+        for after in [Some(1200), None] {
+            let mut inner = browser(Served::default());
+            let (script, sent) = Script::new(move |command: &Value| {
+                if !is_probe(command) {
+                    return inner(command);
+                }
+                let mut answer = thrown(command);
+                answer["after"] = json!(after);
+                after.map(|_| answer).into_iter().collect()
+            });
+            let mut cdp = Cdp::new(Box::new(script));
+            match read(&mut cdp, &opts, deadline()) {
+                Err(Failure::Selector(_)) if after.is_some() => {}
+                Err(Failure::Browser(text)) if after.is_none() => {
+                    assert!(text.contains("did not answer"), "{text}")
+                }
+                other => panic!("{after:?}: {other:?}"),
+            }
+            assert!(sent_with(&sent.lock().unwrap(), "Page.navigate").is_empty());
+        }
 
         // Once the page is there, an error is no word on the selector: it was taken before.
         let mut inner = browser(Served::default());
