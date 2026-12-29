@@ -161,6 +161,14 @@ struct Seen {
     retry_after: u32,
 }
 
+/// A request for another document that the top frame is on its way to.
+struct Move {
+    id: String,
+    began: Instant,
+    /// Whether it posts a form.
+    posts: bool,
+}
+
 struct Net {
     /// The page's top frame.
     frame: String,
@@ -185,7 +193,8 @@ struct Net {
     /// A move that was not followed is not one of them.
     document_url: String,
     document_refused: bool,
-    /// Whether that request posted a form. What it brings is not what a load of the address does.
+    /// Whether the document the frame shows is the answer to a form that was posted. It is not
+    /// what a load of its address brings.
     posted: bool,
     /// Every address a document of the top frame was asked for at, without those a redirect led
     /// to or a form was posted to, and how often the page sent the frame on.
@@ -198,10 +207,10 @@ struct Net {
     again: Option<String>,
     /// Whether the wait found a reason: the next request for a document is the driver's own.
     reloading: bool,
-    /// The request for another document that the frame is on its way to, and when it began. It
-    /// ends when the document is there, or when the request comes to none: it was given up or
-    /// failed, or the answer was one the engine shows nothing for, such as a download.
-    moving: Option<(String, Instant)>,
+    /// The move the frame is making. It ends when the document is there, or when the request comes
+    /// to none: it was given up or failed, or the answer was one the engine shows nothing for,
+    /// such as a download.
+    moving: Option<Move>,
     /// Whether the wait is over: the frame stays where it is while the page is read.
     reading: bool,
     nav_started: Instant,
@@ -338,6 +347,14 @@ fn judge(url: &str, kind: &str, policy: Policy) -> Verdict {
     }
 }
 
+/// Whether a request for a document posts a form. That sends its address something new, whatever
+/// the address was asked for before.
+fn posts_a_form(request: &Value) -> bool {
+    request["method"]
+        .as_str()
+        .is_some_and(|method| method != "GET")
+}
+
 /// The media type without its parameters, in lower case.
 fn media_type(mime: &str) -> String {
     mime.split(';')
@@ -382,11 +399,7 @@ impl Run<'_> {
                 let later = document && self.net.committed.is_some();
                 let hop = params["redirectedRequestId"].as_str().is_some();
                 let moves = later && !hop;
-                // A form that is posted to an address sends it something new, whatever the
-                // address was asked for before.
-                let posts = params["request"]["method"]
-                    .as_str()
-                    .is_some_and(|method| method != "GET");
+                let posts = posts_a_form(&params["request"]);
                 let loads = moves && !posts;
                 let ours = moves && std::mem::take(&mut self.net.reloading);
                 let verdict = match judge(&url, kind, self.policy) {
@@ -421,7 +434,6 @@ impl Run<'_> {
                 if document && !matches!(verdict, Verdict::Stay(_)) {
                     self.net.document_refused = matches!(verdict, Verdict::Refuse(_));
                     self.net.document_url.clone_from(&url);
-                    self.net.posted = posts;
                     if !hop && !posts {
                         self.net.asked.push(url);
                     }
@@ -486,7 +498,11 @@ impl Run<'_> {
                 {
                     self.net.document_requests.insert(id.clone());
                     if self.net.committed.is_some() {
-                        self.net.moving = Some((id.clone(), began));
+                        self.net.moving = Some(Move {
+                            id: id.clone(),
+                            began,
+                            posts: posts_a_form(&params["request"]),
+                        });
                     }
                 }
                 if began == now && self.timers.owed_until.is_some_and(|until| now < until) {
@@ -541,7 +557,7 @@ impl Run<'_> {
                     self.net.document_error =
                         Some(error).filter(|e| !e.is_empty()).map(str::to_string);
                 }
-                self.net.moving.take_if(|(moving, _)| moving == id);
+                self.net.moving.take_if(|by| by.id == id);
                 self.net.in_flight.remove(id);
                 self.timers.request_answered(id, now);
                 self.net.last = Some(now);
@@ -568,7 +584,7 @@ impl Run<'_> {
                             };
                         }
                         self.net.committed = Some(loader);
-                        self.net.moving = None;
+                        self.net.posted = self.net.moving.take().is_some_and(|by| by.posts);
                     }
                     self.net.address = text(&frame["url"]);
                     // Set when the frame shows the engine's own page for an address it could
@@ -824,7 +840,11 @@ impl Run<'_> {
         if reason {
             let session = self.session.clone();
             self.net.reloading = true;
-            self.net.moving = Some((String::new(), Instant::now()));
+            self.net.moving = Some(Move {
+                id: String::new(),
+                began: Instant::now(),
+                posts: false,
+            });
             self.cdp.send("Page.reload", json!({}), &session)?;
         } else {
             self.net.note(format!("{url}: not loaded again"));
@@ -919,7 +939,7 @@ impl Run<'_> {
                     "the page took longer than the time this fetch has".into(),
                 ));
             }
-            let moving = self.net.moving.as_ref().map(|(_, began)| *began);
+            let moving = self.net.moving.as_ref().map(|by| by.began);
             match self.net.loaded {
                 _ if moving.is_some_and(|began| now.duration_since(began) >= LOAD_TIMEOUT) => {
                     return Err(Failure::Timeout(format!(
@@ -3955,6 +3975,44 @@ pub mod tests {
         assert_eq!(documents(&commands), (3, 0));
         assert!(sent_with(&commands, "Page.reload").is_empty());
         drop(commands);
+
+        // A form whose answer is no document leaves the page what it was: one that loads itself
+        // again from its timer is read as it stands. The form is sent once.
+        let mut inner = browser(Served {
+            timers: vec![Timer {
+                at: 700,
+                events: document_request(3, "http://example.org/start").to_vec(),
+            }],
+            after: vec![(100, {
+                let mut form = document_request(2, "http://example.org/form");
+                for event in &mut form {
+                    event["params"]["request"]["method"] = json!("POST");
+                }
+                form.to_vec()
+            })],
+            ..Served::default()
+        });
+        let (script, sent) = Script::new(move |command: &Value| {
+            if is_question(command) {
+                return vec![
+                    json!({ "id": command["id"], "result": { "result": { "value": false } } }),
+                ];
+            }
+            let mut out = inner(command);
+            if let Some(n) = command["params"]["requestId"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("f-"))
+                .filter(|n| *n != "doc")
+            {
+                out.push(given_up(&format!("L{n}")));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "# Heading\nBody text.");
+        assert_eq!(page.refused, ["http://example.org/start: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (2, 1));
 
         // An address that was loaded twice still takes a form.
         let (script, sent) = Script::new(moving(Moving {
