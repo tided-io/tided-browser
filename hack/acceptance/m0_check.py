@@ -819,6 +819,40 @@ def wait_for(cond, seconds):
     return cond()
 
 
+# In place of a browser: writes down what it is told, and answers nothing. It does so in a session
+# of its own, which is not ended with the browser, until the driver has let go of the pipe.
+STAND_IN = """#!%s
+import os
+os.close(4)
+if os.fork() == 0:
+    os.setsid()
+    with os.fdopen(3, "rb") as told, open(%r, "wb") as kept:
+        kept.write(told.read())
+    os.rename(%r, %r)
+    os._exit(0)
+os.wait()
+"""
+
+
+@case("the browser is ended and not asked to close")
+def _():
+    # A page that is closed, or whose browser is, has the requests that were held for it let go,
+    # and the site gets them after they were counted. A page that asks for itself without pause
+    # shows that in some fetches only, so what the driver tells its browser is looked at here. The
+    # stand-in hangs up at once and no page is read. That a page which was read is not closed
+    # either is held by a unit test.
+    browser, part, told = (os.path.join(TMP, n) for n in ("stand-in", "told.part", "told"))
+    with open(browser, "w") as f:
+        f.write(STAND_IN % (sys.executable, part, part, told))
+    os.chmod(browser, 0o700)
+    failed(run({"source": "/static.html", "browser_path": browser}), "failed_retryable", "render_failed")
+    assert wait_for(lambda: os.path.exists(told), 10), "the stand-in kept nothing"
+    with open(told, "rb") as f:
+        methods = [json.loads(m)["method"] for m in f.read().split(b"\0")[:-1]]
+    assert "Target.createTarget" in methods, methods
+    assert not [m for m in methods if "close" in m.lower() or "dispose" in m.lower()], methods
+
+
 @case("no browser and no profile is left after the fetches above")
 def _():
     assert wait_for(lambda: not browsers(), 5), "browser processes left: %d" % len(browsers())
