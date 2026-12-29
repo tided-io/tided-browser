@@ -410,12 +410,15 @@ impl Run<'_> {
                         Verdict::Stay(Some(format!("{url}: not followed while the page was read")))
                     }
                     Verdict::Go(_) if moves && self.net.moved_enough(&url, loads) => {
-                        // A page that has loaded and only loads itself again is read as it
+                        // A page that is there and only loads itself again is read as it
                         // stands. One that wants to go elsewhere is not at its end. Neither is
-                        // one that asks before it has loaded: the engine leaves off reading a
-                        // document at the script that sends the frame on, so what is there is a
-                        // part of the page, and no load event follows.
-                        if loads && self.net.loaded.is_some() && self.net.shows(&url) {
+                        // one that asks before it has been parsed: the engine leaves off reading
+                        // a document at the script that sends the frame on, so what is there is
+                        // a part of the page. No load event follows for a page that asked before
+                        // it had one, so the wait starts here.
+                        let there = self.net.loaded.is_some() || self.net.dom_ready;
+                        if loads && there && self.net.shows(&url) {
+                            self.net.loaded.get_or_insert(now);
                             Verdict::Stay(Some(format!("{url}: not loaded again")))
                         } else {
                             self.net.astray = Some(url.clone());
@@ -1727,6 +1730,8 @@ pub mod tests {
         keeps: bool,
         /// Whether it does so before it has loaded. The engine then sends no load event for it.
         early: bool,
+        /// Whether it has been parsed to its end by then.
+        parsed: bool,
         /// Whether the n-th document does so by posting a form.
         posts: fn(usize) -> bool,
         /// How many milliseconds the n-th request for a document takes to be answered.
@@ -1751,6 +1756,7 @@ pub mod tests {
                 after: |_| 0,
                 keeps: false,
                 early: false,
+                parsed: false,
                 posts: |_| false,
                 takes: |_| 0,
                 none: |_| false,
@@ -1877,8 +1883,11 @@ pub mod tests {
                             ));
                         }
                     }
-                    if goes_to.is_none() || !page.early {
+                    let whole = goes_to.is_none() || !page.early;
+                    if whole || page.parsed {
                         out.push(event("Page.domContentEventFired", json!({})));
+                    }
+                    if whole {
                         out.push(event("Page.loadEventFired", json!({})));
                     }
                     out
@@ -3773,6 +3782,19 @@ pub mod tests {
         let sent = sent.lock().unwrap();
         assert_eq!(documents(&sent), (MAX_LOADS, 1));
         assert!(readings(&sent).is_empty());
+
+        // One that asks as it has been parsed is all there, and is read as it stands.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |_| Some("http://example.org/start".into()),
+            early: true,
+            parsed: true,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.text.as_str(), page.settled), ("Document 2.", "quiet"));
+        assert_eq!(page.refused, ["http://example.org/start: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (MAX_LOADS, 1));
 
         // The second load may be the one that gets through.
         let (script, _) = Script::new(moving(Moving {
