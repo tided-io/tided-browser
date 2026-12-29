@@ -3250,21 +3250,17 @@ pub mod tests {
         ));
     }
 
-    #[test]
-    fn a_page_that_moves_on_as_it_is_asked_a_last_time_is_read_where_it_arrives() {
-        // The element is not in the first document. As it is looked for a last time, the page
-        // sends its frame on to the document that has it.
-        let mut inner = moving(Moving {
-            next: |n| (n == 1).then(|| "http://example.org/next".into()),
-            after: |_| AT_CLOSE,
-            has_element: |n| n == 2,
-            ..Moving::default()
-        });
+    /// A browser that does something else than answer when the element is looked for a last time:
+    /// `then` has the command, and the browser that has served the page until now.
+    fn at_the_last_look<B: FnMut(&Value) -> Vec<Value>>(
+        mut inner: B,
+        mut then: impl FnMut(&Value, &mut B) -> Vec<Value>,
+    ) -> impl FnMut(&Value) -> Vec<Value> {
         let mut loaded: Option<Instant> = None;
-        let mut left = false;
-        let (script, sent) = Script::new(move |command: &Value| {
-            // The scripted page would make its move at a look at its timers. It is made here.
-            if is_look(command) && !left {
+        let mut over = false;
+        move |command: &Value| {
+            // A scripted page would make its move at a look at its timers.
+            if is_look(command) && !over {
                 return vec![
                     json!({ "id": command["id"], "result": { "result": { "value": [0, 0, "D1"] } } }),
                 ];
@@ -3272,31 +3268,80 @@ pub mod tests {
             if command["method"] == "Page.navigate" {
                 loaded = Some(Instant::now());
             }
-            // The wait has one limit here, and what is asked after it is the last look.
-            let over = loaded.is_some_and(|at| at.elapsed() >= Duration::from_millis(600));
-            if is_probe(command) && over && !left {
-                left = true;
+            // The wait has one limit, and what is asked after it is the last look.
+            let late = loaded.is_some_and(|at| at.elapsed() >= Duration::from_millis(600));
+            if is_probe(command) && late && !over {
+                over = true;
+                return then(command, &mut inner);
+            }
+            inner(command)
+        }
+    }
+
+    #[test]
+    fn a_page_that_moves_on_as_it_is_asked_a_last_time_is_read_where_it_arrives() {
+        // The element is not in the first document. As it is looked for a last time, the page
+        // sends its frame on to the document that has it. The answer may come before that is
+        // there, or after.
+        for after in [0, 100] {
+            let inner = moving(Moving {
+                next: |n| (n == 1).then(|| "http://example.org/next".into()),
+                after: |_| AT_CLOSE,
+                has_element: |n| n == 2,
+                ..Moving::default()
+            });
+            let (script, sent) = Script::new(at_the_last_look(inner, move |command, inner| {
                 let mut look = command.clone();
                 look["params"]["expression"] = json!(TIMERS_LOOK.replace("__CLOSES__", "\"D1\""));
                 let mut out = inner(&look);
                 out.retain(|message| message["id"].is_null());
                 out.push(
-                    json!({ "id": command["id"], "result": { "result": { "value": false } } }),
+                    json!({ "id": command["id"], "after": after, "result": { "result": { "value": false } } }),
                 );
-                return out;
-            }
-            inner(command)
-        });
-        let mut cdp = Cdp::new(Box::new(script));
-        let mut opts = options("http://example.org/start");
-        opts.wait_selector = "#ready".into();
-        opts.deferred = opts.settle;
-        let page = read(&mut cdp, &opts, deadline()).unwrap();
-        assert_eq!(
-            (page.text.as_str(), page.selector),
-            ("Document 2.", "found")
-        );
-        assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+                out
+            }));
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.wait_selector = "#ready".into();
+            opts.deferred = opts.settle;
+            let page = read(&mut cdp, &opts, deadline()).unwrap();
+            assert_eq!(
+                (page.text.as_str(), page.selector, page.settled),
+                ("Document 2.", "found", "quiet")
+            );
+            assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+        }
+    }
+
+    #[test]
+    fn what_ends_the_page_as_it_is_asked_a_last_time_is_the_answer() {
+        // The element is there by then. That says nothing of a page that has crashed, nor of one
+        // that wants to go further than it is followed.
+        let ended = |last: fn(usize) -> Vec<Value>| {
+            let inner = moving(Moving {
+                next: |n| (n <= MAX_MOVES).then(|| format!("http://example.org/{n}")),
+                has_element: |_| false,
+                ..Moving::default()
+            });
+            let (script, _) = Script::new(at_the_last_look(inner, move |command, _| {
+                let mut out = last(MAX_MOVES + 2);
+                out.push(json!({ "id": command["id"], "result": { "result": { "value": true } } }));
+                out
+            }));
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.wait_selector = "#ready".into();
+            opts.deferred = opts.settle;
+            read(&mut cdp, &opts, deadline())
+        };
+        match ended(|_| vec![event("Inspector.targetCrashed", json!({}))]) {
+            Err(Failure::Render(text)) => assert_eq!(text, "the page crashed"),
+            other => panic!("{other:?}"),
+        }
+        match ended(|n| document_request(n, "http://example.org/further").to_vec()) {
+            Err(Failure::Astray { url }) => assert_eq!(url, "http://example.org/further"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
