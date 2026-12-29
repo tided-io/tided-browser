@@ -87,6 +87,9 @@ prints the page text, and with `-json` the typed result:
 started the driver. A page the site refuses comes back with its status and the keeper's next
 step, for example `"outcome":"failed_permanent","status":403,"reason":"forbidden","next":"stop"`.
 
+`tided fetch <url> -auto` reads a page over plain HTTP first and starts a browser driver only when
+that is not enough. A keeper newer than `v0.1.0-rc.2` starts this one before any other.
+
 ## 5. Keep a page current
 
 In a directory with a `tided.toml`:
