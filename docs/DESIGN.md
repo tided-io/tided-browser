@@ -465,7 +465,9 @@ one the driver does not read, otherwise the reason the proxy recorded for it. Th
 again after the read, and a frame that went to another document in between is `render_failed`.
 
 The page is read by a script in an isolated world, so the page's own scripts cannot change what
-the reader sees of the DOM API. It walks the rendered tree and leaves out scripts and styles,
+the reader sees of the DOM API. The names on a page still reach it: a form answers with a control
+of its own where a script asks it for a property of that name. So the reader asks the prototypes of
+the DOM what a node is and holds. It walks the rendered tree and leaves out scripts and styles,
 `nav` and `footer`, form controls, embedded media and frames, and anything hidden. An `aside` is
 read in the main part of the page (`main` or `role="main"`, else an `article` that is not itself in
 an `aside`) and left out beside it. On a page that marks no main part it is read, unless more than
@@ -569,7 +571,7 @@ Machine: Apple M4 Max, macOS 26.7.3, Google Chrome 159.0.8154.113, rustc 1.101.0
 | Command | Establishes | Result |
 |---|---|---|
 | `cargo test --locked` | The guard's ranges, the proxy's refusals, the session and its wait against a scripted engine, shaping and limits, typed failures, the user agent flag | 77 passed |
-| `sh hack/acceptance/m0.sh` | 43 cases with a real browser on a loopback site: reading, a note and a sidebar, a body that a timer brings, one that does not come, the bounds of the timer count, a page that goes on loading itself again, one that is reached by a redirect or a form from its own address, one that keeps sending its frame on, one that writes itself anew, a selector that never appears, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
+| `sh hack/acceptance/m0.sh` | 44 cases with a real browser on a loopback site: reading, a note and a sidebar, a form with controls named like its own properties, a body that a timer brings, one that does not come, the bounds of the timer count, a page that goes on loading itself again, one that is reached by a redirect or a form from its own address, one that keeps sending its frame on, one that writes itself anew, a selector that never appears, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
 | `TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` | A keeper (`v0.1.0-rc.2`) finds the driver, reads a body that a timer brings, types its refusals, reports a selector that never appears as a failure, stores and re-reads kept modules, and stores an unchanged page once | `m0_keeper: PASS` |
 | `sh hack/ci.sh` | All of the above with format, lints and the scrub | `GREEN` |
 
