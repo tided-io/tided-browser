@@ -122,6 +122,16 @@ sends its frame on, by script or by a refresh, is read where it ends. When it en
 address that did not load, the answer is that failure, with no files: the engine's own error
 page is never returned as content.
 
+The driver follows five such moves in one fetch, and none to an address the fetch has asked for
+twice already. A page that goes on loading itself again is read as it stands after its second
+load. A page that wants to go elsewhere is not at its end, and the answer is `redirect_refused`.
+No move is followed once the wait is over, so the page that is read stays in place.
+
+A page that had gone quiet and then loads itself again from a timer, as a board does that
+refreshes itself, is read as it stands after its first load. It is loaded a second time only when
+that can bring something else: your `wait_selector` is not in it, it shows no text, or its
+scripts have changed its cookies.
+
 ### Failures the driver classes
 
 | `outcome` | `reason` | When |
@@ -130,7 +140,7 @@ page is never returned as content.
 | `failed_config` | `blocked_host` | The requested address is private, local or reserved. No browser is started. |
 | `failed_config` | `no_browser` | No Chromium-family browser was found. |
 | `failed_config` | `too_large` | The page is larger than `max_bytes` in a shape that cannot be cut (`raw`, `json`). |
-| `failed_permanent` | `redirect_refused` | The page was sent on to an address that is not read: a private address, a scheme other than `http` and `https`, or a document a script made up (`about:blank`, `blob:`). |
+| `failed_permanent` | `redirect_refused` | The page was sent on to an address that is not read: a private address, a scheme other than `http` and `https`, or a document a script made up (`about:blank`, `blob:`). Or it kept sending its frame on: a sixth move, or an address that was asked for twice. |
 | `failed_permanent` | `content_type_mismatch` | The address serves something that is not text, a PDF for example. |
 | `failed_permanent` | `tls_failure` | The certificate or the TLS handshake failed. |
 | `failed_retryable` | `dns_failure` | The name has no address. |
@@ -196,7 +206,7 @@ One JSON line on standard error per fetch:
 | `deferred_ms` | With `deferred`: milliseconds from the load event to the last moment that work was seen going on. |
 | `reader` | `script`: the driver's reader produced the text. `fallback`: it failed on this page and the engine's own layout text was used, which applies none of the rules under [Files](#files). |
 | `requests`, `skipped` | Requests of the page let through, and images, media and fonts left unfetched. |
-| `refused` | Requests the guard refused, at most 8 shown. |
+| `refused` | Requests that were not let through, at most 8 shown: those the guard refused, and moves of the page that were not followed (`not followed`, `not loaded again`). |
 | `connections` | How many connections the browser asked the proxy for. |
 | `dials` | Each of them, at most 40 shown: `connected`, `unrequested` (no request of the page named the host), `blocked` (the address guard refused it), `no_address`, `unreachable`, `unsupported`. |
 | `elapsed_ms` | The time the fetch took. |

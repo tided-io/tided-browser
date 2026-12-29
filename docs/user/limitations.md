@@ -46,6 +46,14 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   5 s, from a timer in a frame or a worker, from a handler given as text, from
   `requestAnimationFrame` or `requestIdleCallback`, on scroll or on a click is read only when it
   is there as the page goes quiet. Name a `wait_selector` and a `render_wait` for such a page.
+- **A page is followed five times when it sends its frame on, and to no address a third time.**
+  One that goes on loading itself again is read as it stands after the second load; one that
+  keeps going elsewhere is `redirect_refused`. The two numbers cannot be set.
+- **A page that says "please wait" and loads itself again from a timer can be read as that.** The
+  driver loads a quiet page a second time only when it has a reason to
+  ([contract.md](contract.md#answer)), and one reason is that the page's cookies have changed. A
+  cookie that scripts may not read (`HttpOnly`) does not count, since the page cannot tell of it.
+  Name a `wait_selector` for such a page.
 - **The timers of one document are waited for in a fetch.** When a page that was waited for
   sends its frame on, the next one is read when it is quiet, without what its own timers would
   bring. A `wait_selector` is looked for there for 3 s, or for the `render_wait` you name.
