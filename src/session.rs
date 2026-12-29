@@ -664,11 +664,12 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Whether an element matches the selector now. A selector the engine does not take can
-    /// never match: that is the caller's to put right, and no wait will.
+    /// Whether an element matches the selector now. An error says that the engine threw: on an
+    /// empty page it does not take the selector, on any other a script of the page's may be why.
     fn selector_is_there(&mut self, selector: &str) -> Result<bool, Failure> {
+        // `document.querySelector` is the page's own form where a form has that name.
         let expression = format!(
-            "!!document.querySelector({})",
+            "!!Document.prototype.querySelector.call(document, {})",
             Value::String(selector.to_string())
         );
         let Ok(answer) = self.call(
@@ -842,8 +843,10 @@ impl Run<'_> {
                 Some(at) => {
                     if now >= next_look {
                         if !found {
+                            // The selector was tried on the empty page. An error here is of
+                            // this page's making, and is no word on the selector.
                             let document = self.net.committed.clone();
-                            if self.selector_is_there(selector)? {
+                            if self.selector_is_there(selector).unwrap_or(false) {
                                 found_in = document;
                             }
                         }
@@ -890,7 +893,7 @@ impl Run<'_> {
                     if self.net.dom_ready {
                         // The selector was never looked for in this document: the wait for it
                         // starts at the load event, which did not come.
-                        let found = found || self.selector_is_there(selector)?;
+                        let found = found || self.selector_is_there(selector).unwrap_or(false);
                         return Ok(Wait {
                             settled: "load_timeout",
                             selector: named(found),
@@ -1438,6 +1441,11 @@ pub mod tests {
         command["method"] == "Runtime.evaluate" && expression(command).contains("t.fired")
     }
 
+    /// Whether a command looks for a selector.
+    fn is_probe(command: &Value) -> bool {
+        command["method"] == "Runtime.evaluate" && expression(command).contains(".querySelector.")
+    }
+
     /// Whether a command asks the page if it has a reason to be loaded again.
     fn is_question(command: &Value) -> bool {
         command["method"] == "Runtime.evaluate" && expression(command) == RELOAD_REASON
@@ -1449,7 +1457,7 @@ pub mod tests {
         command["method"] == "Runtime.evaluate"
             && !is_look(command)
             && !is_question(command)
-            && !expression(command).starts_with("!!document.querySelector")
+            && !is_probe(command)
     }
 
     /// A browser that serves one document as described.
@@ -1500,9 +1508,7 @@ pub mod tests {
                     out
                 }
                 "Page.createIsolatedWorld" => vec![reply(json!({ "executionContextId": 7 }))],
-                "Runtime.evaluate"
-                    if expression(command).starts_with("!!document.querySelector") =>
-                {
+                "Runtime.evaluate" if is_probe(command) => {
                     vec![reply(
                         json!({ "result": { "type": "boolean", "value": since >= served.selector_at } }),
                     )]
@@ -2578,7 +2584,7 @@ pub mod tests {
             .to_string();
         assert_eq!(
             probe,
-            "!!document.querySelector(\"main > article[data-id=\\\"7\\\"]\")"
+            "!!Document.prototype.querySelector.call(document, \"main > article[data-id=\\\"7\\\"]\")"
         );
     }
 
@@ -2687,15 +2693,19 @@ pub mod tests {
         ));
     }
 
+    /// What the browser answers when an expression throws.
+    fn thrown(command: &Value) -> Value {
+        json!({ "id": command["id"], "result": {
+            "result": { "type": "object", "subtype": "error" },
+            "exceptionDetails": { "text": "Uncaught Error" } } })
+    }
+
     #[test]
     fn a_selector_the_engine_does_not_take_is_the_callers_to_put_right() {
         let mut inner = browser(Served::default());
         let (script, sent) = Script::new(move |command: &Value| {
-            if expression(command).starts_with("!!document.querySelector") {
-                let id = command["id"].as_u64().unwrap();
-                return vec![json!({ "id": id, "result": {
-                    "result": { "type": "object", "subtype": "error" },
-                    "exceptionDetails": { "text": "Uncaught SyntaxError" } } })];
+            if is_probe(command) {
+                return vec![thrown(command)];
             }
             inner(command)
         });
@@ -2710,6 +2720,23 @@ pub mod tests {
         // It is said before the site is asked for anything, and without the wait.
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(sent_with(&sent.lock().unwrap(), "Page.navigate").is_empty());
+
+        // Once the page is there, an error is of the page's making: the selector was taken.
+        let mut inner = browser(Served::default());
+        let mut navigated = false;
+        let (script, _) = Script::new(move |command: &Value| {
+            navigated |= command["method"] == "Page.navigate";
+            if navigated && is_probe(command) {
+                return vec![thrown(command)];
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        opts.wait_selector = "#ready".into();
+        match read(&mut cdp, &opts, deadline()) {
+            Err(Failure::Timeout(text)) => assert!(text.contains("\"#ready\""), "{text}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -3242,10 +3269,7 @@ pub mod tests {
                     .is_some_and(|e| e.contains("const WANT_HTML"));
             if reading {
                 // The driver's reader throws on this page.
-                let id = command["id"].as_u64().unwrap();
-                return vec![json!({ "id": id, "result": {
-                    "result": { "type": "object", "subtype": "error" },
-                    "exceptionDetails": { "text": "Uncaught RangeError" } } })];
+                return vec![thrown(command)];
             }
             inner(command)
         });
