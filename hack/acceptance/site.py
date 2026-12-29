@@ -378,8 +378,9 @@ PAGES = {
     "/return.html": ("text/html", "<!DOCTYPE html><title>Back</title><p>Before.</p><script>setTimeout(() => history.back(), 50);</script>"),
     # Writes itself anew for as long as it is shown. The engine reports a load each time.
     "/anew.html": ("text/html", "<!DOCTYPE html><title>Anew</title><p>Before.</p><script>setInterval(() => { document.open(); document.write('<p>Tide report.</p>'); document.close(); }, 300);</script>"),
-    # Posts a form to its own address.
+    # Posts a form to its own address, and has a form by the name of what looks for a selector.
     "/form.html": ("text/html", "<!DOCTYPE html><title>Form</title><p>Before.</p><form method='post'></form><script>setTimeout(() => document.forms[0].submit(), 1500);</script>"),
+    "/named.html": ("text/html", "<!DOCTYPE html><title>Named</title><p id='notice'>Tide report.</p><form name='querySelector'></form>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),
     "/data.json": ("application/json", '{"b":[1,2],"a":"x"}'),

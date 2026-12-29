@@ -548,6 +548,10 @@ def _():
     a = run({"source": "/timer.html", "wait_selector": "#notice"})
     fetched(a)
     eq((a.text(), a.trace.get("selector")), (NOTICE_TEXT, "found"), "found behind a timer")
+    # A page may have an element by the name of what looks for a selector.
+    a = run({"source": "/named.html", "wait_selector": "#notice"})
+    fetched(a)
+    eq((a.text(), a.trace.get("selector")), ("Tide report.\n", "found"), "found beside a form of that name")
 
 
 @case("a selector that never appears is a timeout, never a page")
@@ -598,6 +602,8 @@ def _():
     assert a.get("content_type", "").endswith("xml"), a.get("content_type")
     eq(a.text(), '<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title></channel></rss>', "xml")
     failed(run({"source": "/paper.pdf"}), "failed_permanent", "content_type_mismatch")
+    # Nothing in it can match a selector, which is no reason to say that the page was slow.
+    failed(run({"source": "/paper.pdf", "wait_selector": "#notice"}), "failed_permanent", "content_type_mismatch")
     # A page asked for as JSON is a page: its rendered HTML, never its text parsed as a number.
     a = run({"source": "/static.html", "shape": "json"})
     fetched(a)
