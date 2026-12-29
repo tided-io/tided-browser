@@ -485,7 +485,7 @@ impl Run<'_> {
                         self.net.moving = Some((id.clone(), began));
                     }
                 }
-                if self.timers.owed_until.is_some_and(|until| now < until) {
+                if began == now && self.timers.owed_until.is_some_and(|until| now < until) {
                     self.timers.owed.insert(id);
                 }
                 self.net.last = Some(now);
@@ -2624,16 +2624,19 @@ pub mod tests {
     #[test]
     fn a_page_that_does_not_go_quiet_has_a_grace_after_its_timer_ran_and_no_more() {
         // A request that stays open from before the timer, which is therefore not the timer's
-        // work, and a timer that runs 200 ms after the page loaded.
+        // work, and a timer that runs 200 ms after the page loaded. The request is redirected as
+        // the timer runs and once more after it: it is still the same request.
+        let poll = event(
+            "Network.requestWillBeSent",
+            json!({ "requestId": "poll", "request": { "url": "http://example.org/poll" }, "type": "Fetch" }),
+        );
         let served = Served {
-            extra: vec![event(
-                "Network.requestWillBeSent",
-                json!({ "requestId": "poll", "request": { "url": "http://example.org/poll" }, "type": "Fetch" }),
-            )],
+            extra: vec![poll.clone()],
             timers: vec![Timer {
                 at: 200,
-                events: vec![],
+                events: vec![poll.clone()],
             }],
+            after: vec![(400, vec![poll])],
             ..Served::default()
         };
         let (script, _) = Script::new(browser(served));
@@ -2642,9 +2645,9 @@ pub mod tests {
         opts.deferred = Duration::from_secs(10);
         let page = read(&mut cdp, &opts, deadline()).unwrap();
         assert_eq!((page.settled, page.deferred), ("settle_time", "done"));
-        // Past its 600 ms by the grace that follows the timer, and far short of the 10 s.
+        // Past its 600 ms by the 2 s that follow the timer, and far short of the 10 s.
         assert!(
-            page.waited >= TIMER_GRACE && page.waited < TIMER_GRACE + Duration::from_millis(1500),
+            page.waited >= Duration::from_millis(2200) && page.waited < Duration::from_millis(3200),
             "{:?}",
             page.waited
         );
