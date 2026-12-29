@@ -106,6 +106,7 @@ pub struct Page {
     /// The accessibility tree as the engine reports it, when it was asked for.
     pub ax_nodes: Option<Value>,
     pub data: Vec<Captured>,
+    /// How many requests were let through, and how many were skipped.
     pub requests: usize,
     pub skipped: usize,
     pub refused: Vec<String>,
@@ -383,7 +384,6 @@ impl Run<'_> {
                     .is_some_and(|method| method != "GET");
                 let loads = moves && !posts;
                 let ours = moves && std::mem::take(&mut self.net.reloading);
-                self.net.requests += 1;
                 let verdict = match judge(&url, kind, self.policy) {
                     _ if later && self.net.reading => {
                         Verdict::Stay(Some(format!("{url}: not followed while the page was read")))
@@ -425,6 +425,7 @@ impl Run<'_> {
                 let session = self.session.clone();
                 match verdict {
                     Verdict::Go(host) => {
+                        self.net.requests += 1;
                         // Approved before the request goes on, so the proxy knows the host by
                         // the time the browser connects.
                         if let Some(host) = host {
@@ -2006,7 +2007,7 @@ pub mod tests {
         APPROVED.with(|a| assert_eq!(*a.borrow(), ["example.org", "api.example.org"]));
         assert_eq!(
             (page.requests, page.skipped, page.refused.len()),
-            (7, 1, 3),
+            (3, 1, 3),
             "{:?}",
             page.refused
         );
