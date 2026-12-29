@@ -273,7 +273,7 @@ def loads(path, request):
     return a, hits()["paths"].get(path, 0) - before
 
 
-@case("a page that goes on loading itself again is asked for twice at most, and read")
+@case("a page that goes on loading itself again is loaded twice at most, and read")
 def _():
     # At once: the third request is given up, and the page is read as it stands.
     a, n = loads("/reload.html", {})
@@ -323,6 +323,17 @@ def _():
         a, n = loads("/reloadeager.html", {})
         fetched(a)
         eq((n, a.text()), (2, "Tide report.\nLoad 2.\n"), "every millisecond")
+    # From a script that is busy until it asks. The page cannot take back the load that the driver
+    # orders for it.
+    a, n = loads("/reloadbusy.html", {})
+    fetched(a)
+    eq((n, a.text()), (2, "Tide report.\nLoad 2.\n"), "from a busy script")
+    # Before the answer to its last request is there: the page takes each load back for the next,
+    # and is read as it stands once it has sent its frame on five times.
+    a, n = loads("/reloadlost.html", {})
+    fetched(a)
+    eq(a.text(), "Tide report.\nLoad 1.\n", "faster than it is answered")
+    assert n <= 6, n
     # As often as it can: the wait still ends, and the trace counts what was let through.
     a, n = loads("/reloadoften.html", {})
     fetched(a)

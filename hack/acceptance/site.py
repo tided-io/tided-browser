@@ -412,8 +412,12 @@ PAGES = {
     # form it posted brought no document.
     "/reloadparsed.html": ("text/html", RELOAD % "addEventListener('DOMContentLoaded', again);"),
     "/reloadform.html": ("text/html", RELOAD % "document.write('<form method=post action=/none></form>'); addEventListener('load', () => document.forms[0].submit()); setTimeout(again, 1500);"),
-    # Changes its cookies and asks for itself every millisecond from then on, until it is left.
+    # Three that change their cookies and ask for themselves without end. The first does so every
+    # millisecond until it is left, the second at the end of 100 ms of work each time, and the last
+    # every 100 ms from the start, while its answers take longer.
     "/reloadeager.html": ("text/html", RELOAD % "if (load === 1) setTimeout(() => { document.cookie = 'load=1'; setInterval(again, 1); }, 1500);"),
+    "/reloadbusy.html": ("text/html", RELOAD % "setTimeout(() => setInterval(() => { const t = performance.now(); while (performance.now() - t < 100); document.cookie = 'now=' + t; again(); }, 1), 1500);"),
+    "/reloadlost.html": ("text/html", RELOAD % "setInterval(() => { document.cookie = 'now=' + performance.now(); again(); }, 100);"),
     "/reloadoften.html": ("text/html", RELOAD % "setTimeout(() => {}, 2000); setTimeout(() => setInterval(() => { again(); const t = performance.now(); while (performance.now() - t < 60); }, 50), 900);"),
     # Sends its frame to a new address each time, and two pages that send it to each other.
     "/onward.html": ("text/html", "<!DOCTYPE html><title>Onward</title><p>Please wait.</p><script>location.replace('/onward.html?' + (Number(location.search.slice(1)) + 1));</script>"),
@@ -520,6 +524,8 @@ class Site(http.server.BaseHTTPRequestHandler):
                 state = {"paths": dict(HITS), "agents": dict(AGENTS), "canary_connections": CANARY["connections"]}
             return self.send(200, "application/json", json.dumps(state))
         agent = self.count(path)
+        if path == "/reloadlost.html" and "now=" in self.headers.get("Cookie", ""):
+            time.sleep(0.4)
         if path in PAGES:
             ctype, body = PAGES[path]
             return self.send(200, ctype, body, HEADERS.get(path))
