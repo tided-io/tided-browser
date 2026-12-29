@@ -180,8 +180,8 @@ struct Net {
     /// A move that was not followed is not one of them.
     document_url: String,
     document_refused: bool,
-    /// Every address a document of the top frame was asked for at, and how often the page sent
-    /// the frame on.
+    /// Every address a document of the top frame was asked for at, without those a redirect led
+    /// to, and how often the page sent the frame on.
     asked: Vec<String>,
     moves: usize,
     /// Where the page wanted to go when it had sent its frame on too often.
@@ -368,7 +368,8 @@ impl Run<'_> {
                 // Once the frame shows a document, a request for another is the page sending it
                 // on, unless it is the next hop of a redirect.
                 let later = document && self.net.committed.is_some();
-                let moves = later && params["redirectedRequestId"].as_str().is_none();
+                let hop = params["redirectedRequestId"].as_str().is_some();
+                let moves = later && !hop;
                 let ours = moves && std::mem::take(&mut self.net.reloading);
                 self.net.requests += 1;
                 let verdict = match judge(&url, kind, self.policy) {
@@ -403,7 +404,9 @@ impl Run<'_> {
                 if document && !matches!(verdict, Verdict::Stay(_)) {
                     self.net.document_refused = matches!(verdict, Verdict::Refuse(_));
                     self.net.document_url.clone_from(&url);
-                    self.net.asked.push(url);
+                    if !hop {
+                        self.net.asked.push(url);
+                    }
                     self.net.moves += usize::from(moves);
                 }
                 let session = self.session.clone();
@@ -2976,7 +2979,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_next_hop_of_a_redirect_is_no_move_of_the_page() {
+    fn the_next_hop_of_a_redirect_is_neither_a_move_nor_a_load() {
         // The page's own move is answered with one redirect after another. The hops are judged
         // by the guard like every request, and are not counted as moves.
         let mut inner = browser(Served {
@@ -3004,6 +3007,29 @@ pub mod tests {
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
         assert!(page.refused.is_empty(), "{:?}", page.refused);
         assert_eq!(documents(&sent.lock().unwrap()), (10, 0));
+
+        // Nor is a hop a load of its address. The site sets a cookie and redirects to the same
+        // address, and the page then loads itself again to get through.
+        let mut inner = moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/start".into()),
+            ..Moving::default()
+        });
+        let mut redirected = false;
+        let (script, sent) = Script::new(move |command: &Value| {
+            let first = command["params"]["requestId"] == "f-1";
+            if command["method"] == "Fetch.continueRequest" && first && !redirected {
+                redirected = true;
+                let [_, mut hop] = document_request(1, "http://example.org/start");
+                hop["params"]["redirectedRequestId"] = json!("f-1");
+                return vec![json!({ "id": command["id"], "result": {} }), hop];
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 0));
     }
 
     #[test]
