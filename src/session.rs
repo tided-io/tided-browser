@@ -161,12 +161,28 @@ struct Seen {
     retry_after: u32,
 }
 
-/// A request for another document that the top frame is on its way to.
-struct Move {
-    id: String,
-    began: Instant,
+/// A request for a document of the top frame.
+#[derive(Default)]
+struct Asked {
+    /// The addresses it went to, its own and those of redirects, without one a form was posted
+    /// to. It has an address once, however often it comes by it.
+    addresses: Vec<String>,
     /// Whether it posts a form.
     posts: bool,
+    /// Whether it came to no document: it was given up or failed, or its answer was one the
+    /// engine shows nothing for, such as a download.
+    over: bool,
+}
+
+/// A document that the top frame is on its way to.
+struct Move {
+    /// The request for it, or nothing while the driver has ordered a load and the engine has not
+    /// begun it.
+    id: String,
+    began: Instant,
+    /// Whether the frame has shown another document since the request was sent. The page that
+    /// asked is not the one that is there.
+    left: bool,
 }
 
 struct Net {
@@ -188,7 +204,7 @@ struct Net {
     /// The address the engine could not load, when the frame shows its error page for it.
     unreachable: Option<String>,
     /// The requests for a document of the top frame, and the engine's word on the last that failed.
-    document_requests: HashSet<String>,
+    document_requests: HashMap<String, Asked>,
     document_error: Option<String>,
     /// The latest document response of the top frame.
     last_document: Option<String>,
@@ -199,11 +215,9 @@ struct Net {
     /// Whether the document the frame shows is the answer to a form that was posted. It is not
     /// what a load of its address brings.
     posted: bool,
-    /// The addresses the top frame was sent to, by a move or by a redirect, without those a form
-    /// was posted to. A move that comes by an address twice, as one does that is redirected to
-    /// where it began, has it once: `since` says where the latest move begins in the list.
-    asked: Vec<String>,
-    since: usize,
+    /// The addresses that brought the documents the top frame has shown, those of redirects
+    /// included, each as often as it did.
+    loads: Vec<String>,
     /// How often the page sent the frame on.
     moves: usize,
     /// Where the page wanted to go when it had sent its frame on too often.
@@ -211,12 +225,13 @@ struct Net {
     /// The address the page shows and asked for again while it was held for its timers only. The
     /// request was given up, and the wait has yet to ask the page whether it had a reason.
     again: Option<String>,
-    /// Whether the wait found a reason: the next request for a document is the driver's own.
+    /// Whether the wait found a reason and ordered a load. From then on the page's own requests
+    /// for itself are let through as well: one of them may take the place of that load.
     reloading: bool,
-    /// The move the frame is making. It ends when the document is there, or when the request comes
-    /// to none: it was given up or failed, or the answer was one the engine shows nothing for,
-    /// such as a download.
-    moving: Option<Move>,
+    /// The moves the frame is making, in the order they were asked for. The engine gives one up
+    /// for the next, but not when it is about to show its document. A move ends when a document
+    /// that was asked for no earlier is there, or when its request is over.
+    moving: Vec<Move>,
     /// Whether the wait is over: the frame stays where it is while the page is read.
     reading: bool,
     nav_started: Instant,
@@ -235,8 +250,17 @@ impl Net {
     /// Whether the page has sent its frame on as often as it may, for a move to `url` that
     /// `loads` the address and does not post a form to it.
     fn moved_enough(&self, url: &str, loads: bool) -> bool {
-        self.moves >= MAX_MOVES
-            || (loads && self.asked.iter().filter(|a| *a == url).count() >= MAX_LOADS)
+        let loaded = self.loads.iter().filter(|a| *a == url).count();
+        self.moves >= MAX_MOVES || (loads && loaded + self.coming(url) >= MAX_LOADS)
+    }
+
+    /// How many documents are on their way that `url` brings.
+    fn coming(&self, url: &str) -> usize {
+        self.moving
+            .iter()
+            .filter_map(|on| self.document_requests.get(&on.id))
+            .filter(|asked| asked.addresses.iter().any(|a| a == url))
+            .count()
     }
 
     /// Whether a load of `url` is the page loading itself again.
@@ -396,10 +420,15 @@ impl Run<'_> {
         match method {
             "Fetch.requestPaused" => {
                 let id = text(&params["requestId"]);
+                // The same request as the `Network` events call it.
+                let by = text(&params["networkId"]);
                 let url = text(&params["request"]["url"]);
                 let kind = params["resourceType"].as_str().unwrap_or("");
                 let document = kind == "Document"
                     && params["frameId"].as_str() == Some(self.net.frame.as_str());
+                // The page gave this one up for its next, and the engine holds it only now. It is
+                // no move any more.
+                let over = document && self.net.document_requests.get(&by).is_some_and(|r| r.over);
                 // Once the frame shows a document, a request for another is the page sending it
                 // on, unless it is the next hop of a redirect.
                 let later = document && self.net.committed.is_some();
@@ -407,8 +436,9 @@ impl Run<'_> {
                 let moves = later && !hop;
                 let posts = posts_a_form(&params["request"]);
                 let loads = moves && !posts;
-                let ours = moves && std::mem::take(&mut self.net.reloading);
+                let ours = moves && self.net.reloading;
                 let verdict = match judge(&url, kind, self.policy) {
+                    _ if over => Verdict::Stay(None),
                     _ if later && self.net.reading => {
                         Verdict::Stay(Some(format!("{url}: not followed while the page was read")))
                     }
@@ -418,9 +448,15 @@ impl Run<'_> {
                         // one that asks before it has been parsed: the engine leaves off reading
                         // a document at the script that sends the frame on, so what is there is
                         // a part of the page. No load event follows for a page that asked before
-                        // it had one, so the wait starts here.
-                        let there = self.net.loaded.is_some() || self.net.dom_ready;
-                        if loads && there && self.net.shows(&url) {
+                        // it had one, so the wait starts here. When it was the page before that
+                        // asked, the one that is there goes on loading; and when the address is
+                        // on its way already, the frame goes on to that.
+                        let left = self.net.moving.iter().any(|on| on.left && on.id == by);
+                        let coming = loads && self.net.coming(&url) > 0;
+                        let again = loads && self.net.shows(&url);
+                        if coming || (again && left) {
+                            Verdict::Stay(Some(format!("{url}: not loaded again")))
+                        } else if again && (self.net.loaded.is_some() || self.net.dom_ready) {
                             self.net.loaded.get_or_insert(now);
                             Verdict::Stay(Some(format!("{url}: not loaded again")))
                         } else {
@@ -443,11 +479,9 @@ impl Run<'_> {
                 if document && !matches!(verdict, Verdict::Stay(_)) {
                     self.net.document_refused = matches!(verdict, Verdict::Refuse(_));
                     self.net.document_url.clone_from(&url);
-                    if !hop {
-                        self.net.since = self.net.asked.len();
-                    }
-                    if !posts && !self.net.asked[self.net.since..].contains(&url) {
-                        self.net.asked.push(url);
+                    let asked = self.net.document_requests.entry(by.clone()).or_default();
+                    if !posts && !asked.addresses.contains(&url) {
+                        asked.addresses.push(url);
                     }
                     self.net.moves += usize::from(moves);
                 }
@@ -483,9 +517,10 @@ impl Run<'_> {
                         )?;
                     }
                     // A navigation that is given up leaves the document in place. For any other
-                    // error the engine would show a page of its own.
+                    // error the engine would show a page of its own. The move that the page has
+                    // asked for since goes on.
                     Verdict::Stay(why) => {
-                        self.net.moving = None;
+                        self.net.moving.retain(|on| on.id != by);
                         if let Some(why) = why {
                             self.net.note(why);
                         }
@@ -517,12 +552,16 @@ impl Run<'_> {
                         .as_str()
                         .is_none_or(|f| f == self.net.frame.as_str())
                 {
-                    self.net.document_requests.insert(id.clone());
-                    if self.net.committed.is_some() {
-                        self.net.moving = Some(Move {
+                    let asked = self.net.document_requests.entry(id.clone()).or_default();
+                    asked.posts = posts_a_form(&params["request"]);
+                    let known = self.net.moving.iter().any(|on| on.id == id);
+                    if self.net.committed.is_some() && !known {
+                        // The load the driver ordered, or what the page did in its place.
+                        self.net.moving.retain(|on| !on.id.is_empty());
+                        self.net.moving.push(Move {
                             id: id.clone(),
                             began,
-                            posts: posts_a_form(&params["request"]),
+                            left: false,
                         });
                     }
                 }
@@ -571,13 +610,16 @@ impl Run<'_> {
             "Network.loadingFailed" => {
                 let id = params["requestId"].as_str().unwrap_or("");
                 let error = params["errorText"].as_str().unwrap_or("");
-                // A request that was given up, for the page's next one or by the driver, says
-                // nothing of the document the frame shows.
-                if self.net.document_requests.contains(id) && error != "net::ERR_ABORTED" {
-                    self.net.document_error =
-                        Some(error).filter(|e| !e.is_empty()).map(str::to_string);
+                if let Some(asked) = self.net.document_requests.get_mut(id) {
+                    asked.over = true;
+                    // A request that was given up, for the page's next one or by the driver, says
+                    // nothing of the document the frame shows.
+                    if error != "net::ERR_ABORTED" {
+                        self.net.document_error =
+                            Some(error).filter(|e| !e.is_empty()).map(str::to_string);
+                    }
                 }
-                self.net.moving.take_if(|by| by.id == id);
+                self.net.moving.retain(|on| on.id != id);
                 self.net.in_flight.remove(id);
                 self.timers.request_answered(id, now);
                 self.net.last = Some(now);
@@ -606,8 +648,19 @@ impl Run<'_> {
                         // What the document that was left still asked for is no work of this
                         // one, and the engine does not tell of its end.
                         self.net.in_flight.clear();
-                        self.net.committed = Some(loader);
-                        self.net.posted = self.net.moving.take().is_some_and(|by| by.posts);
+                        // A document it asked for after this one is still on its way.
+                        self.net.moving.retain(|on| !on.id.is_empty());
+                        let shown = self.net.moving.iter().position(|on| on.id == loader);
+                        self.net.moving.drain(..shown.map_or(0, |at| at + 1));
+                        for on in &mut self.net.moving {
+                            on.left = true;
+                        }
+                        self.net.committed = Some(loader.clone());
+                    }
+                    let asked = self.net.document_requests.get_mut(&loader);
+                    self.net.posted = asked.as_ref().is_some_and(|r| r.posts);
+                    if let Some(asked) = asked {
+                        self.net.loads.append(&mut asked.addresses);
                     }
                     self.net.address = text(&frame["url"]);
                     // Set when the frame shows the engine's own page for an address it could
@@ -745,7 +798,7 @@ impl Run<'_> {
     /// gives it so long to answer. A page on its way to another document is asked nothing: the
     /// engine would keep the question, and the next document would answer it.
     fn ask(&mut self, expression: &str, world: Option<i64>, limit: Duration) -> Option<Value> {
-        if self.net.moving.is_some() {
+        if !self.net.moving.is_empty() {
             return None;
         }
         let mut params = json!({ "expression": expression, "returnByValue": true });
@@ -863,13 +916,13 @@ impl Run<'_> {
             || self
                 .ask(RELOAD_REASON, None, LOOK_TIMEOUT)
                 .is_some_and(|answer| answer["result"]["value"].as_bool() == Some(true));
-        if reason && self.net.moving.is_none() && self.net.committed == document {
+        if reason && self.net.moving.is_empty() && self.net.committed == document {
             let session = self.session.clone();
             self.net.reloading = true;
-            self.net.moving = Some(Move {
+            self.net.moving.push(Move {
                 id: String::new(),
                 began: Instant::now(),
-                posts: false,
+                left: false,
             });
             self.cdp.send("Page.reload", json!({}), &session)?;
         } else {
@@ -891,7 +944,7 @@ impl Run<'_> {
         *found_in = document.clone().filter(|_| matches!(there, Ok(Some(true))));
         let net = &self.net;
         net.committed == document
-            && net.moving.is_none()
+            && net.moving.is_empty()
             && net.again.is_none()
             && net.astray.is_none()
             && net.gone.is_none()
@@ -965,7 +1018,7 @@ impl Run<'_> {
                     "the page took longer than the time this fetch has".into(),
                 ));
             }
-            let moving = self.net.moving.as_ref().map(|by| by.began);
+            let moving = self.net.moving.last().map(|on| on.began);
             match self.net.loaded {
                 _ if moving.is_some_and(|began| now.duration_since(began) >= LOAD_TIMEOUT) => {
                     return Err(Failure::Timeout(format!(
@@ -1136,19 +1189,18 @@ pub fn read(
         committed: None,
         address: String::new(),
         unreachable: None,
-        document_requests: HashSet::new(),
+        document_requests: HashMap::new(),
         document_error: None,
         last_document: None,
         document_url: opts.url.clone(),
         document_refused: false,
         posted: false,
-        asked: Vec::new(),
-        since: 0,
+        loads: Vec::new(),
         moves: 0,
         astray: None,
         again: None,
         reloading: false,
-        moving: None,
+        moving: Vec::new(),
         reading: false,
         nav_started: Instant::now(),
         last: None,
@@ -1625,7 +1677,7 @@ pub mod tests {
                     let mut out = vec![
                         event(
                             "Fetch.requestPaused",
-                            json!({ "requestId": "f-doc", "frameId": "frame", "request": { "url": url }, "resourceType": "Document" }),
+                            json!({ "requestId": "f-doc", "networkId": "L1", "frameId": "frame", "request": { "url": url }, "resourceType": "Document" }),
                         ),
                         event(
                             "Network.requestWillBeSent",
@@ -1787,7 +1839,8 @@ pub mod tests {
             ),
             event(
                 "Fetch.requestPaused",
-                json!({ "requestId": format!("f-{n}"), "frameId": "frame", "request": { "url": url }, "resourceType": "Document" }),
+                json!({ "requestId": format!("f-{n}"), "networkId": format!("L{n}"), "frameId": "frame",
+                        "request": { "url": url }, "resourceType": "Document" }),
             ),
         ]
     }
@@ -3393,7 +3446,7 @@ pub mod tests {
                 let over = loaded.is_some_and(|at| at.elapsed() >= Duration::from_millis(1800));
                 if is_probe(command) && over && !left {
                     left = true;
-                    let mut out = document_request(2, "http://example.org/start").to_vec();
+                    let mut out = document_request(8, "http://example.org/start").to_vec();
                     out.push(
                         json!({ "id": command["id"], "after": after, "result": { "result": { "value": there } } }),
                     );
@@ -4232,6 +4285,19 @@ pub mod tests {
         assert!(sent_with(&commands, "Page.reload").is_empty());
         drop(commands);
 
+        // The page that comes back is one a load of its address brings. When it goes on loading
+        // itself again it is read as it stands.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |_| Some("http://example.org/start".into()),
+            posts: |n| n == 1,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 3.");
+        assert_eq!(page.refused, ["http://example.org/start: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 1));
+
         // A form whose answer is no document leaves the page what it was: one that loads itself
         // again from its timer is read as it stands. The form is sent once.
         let mut inner = browser(Served {
@@ -4296,6 +4362,16 @@ pub mod tests {
         assert_eq!(documents(&sent.lock().unwrap()), (1 + MAX_MOVES, 1));
     }
 
+    /// The page asks for the n-th document while it still waits for the one it asked for as the
+    /// m-th, which the engine gives up then. It holds that one a moment later, when it has told
+    /// of the next: the order Chrome was seen to use.
+    fn asked_over(m: usize, first: &str, n: usize, next: &str) -> Vec<Value> {
+        let [asked, held] = document_request(m, first);
+        let [asked_next, held_next] = document_request(n, next);
+        let given_up = given_up(&format!("L{m}"));
+        vec![asked, given_up, asked_next, held, held_next]
+    }
+
     /// A browser that serves a page, does something of its own at the first look `at` that many
     /// milliseconds after the page was asked for, and shows the document "Document 9." for the
     /// request "f-9" 700 ms after it was let through. The page may be asked nothing in between.
@@ -4345,6 +4421,282 @@ pub mod tests {
         }
     }
 
+    /// A page that loads itself once more, and what the browser does about that request.
+    fn loaded_twice() -> (Served, impl FnMut(&Value) -> Option<Vec<Value>>) {
+        let start = "http://example.org/start";
+        let served = Served {
+            extra: document_request(2, start).to_vec(),
+            ..Served::default()
+        };
+        (served, move |command| {
+            (command["params"]["requestId"] == "f-2").then(|| {
+                let mut out = vec![json!({ "id": command["id"], "result": {} })];
+                out.extend(document_shown(2, start));
+                out
+            })
+        })
+    }
+
+    #[test]
+    fn a_move_that_began_after_the_one_that_is_given_up_goes_on() {
+        // The page was loaded twice. It asks for a third load and goes elsewhere in the next
+        // moment. The engine holds the first of the two when it was given up, and the driver has
+        // nothing to decide on it.
+        let (twice, second_load) = loaded_twice();
+        let (script, sent) = Script::new(goes_on_to_the_ninth(
+            twice,
+            200,
+            asked_over(3, "http://example.org/start", 9, "http://example.org/next"),
+            second_load,
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 9.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 1));
+
+        // A page that is held for its timer does the same. The engine may hold the first request
+        // in time as well, and then it is the driver that gives it up. The page is not asked why
+        // it wanted to be loaded again, and is not loaded: that would call it back. An element
+        // that is waited for and is not there is no reason to either.
+        let mut in_time = document_request(2, "http://example.org/start").to_vec();
+        in_time.push(given_up("L2"));
+        in_time.extend(document_request(9, "http://example.org/next"));
+        let late = asked_over(2, "http://example.org/start", 9, "http://example.org/next");
+        for (asks, noted) in [(late, false), (in_time, true)] {
+            for selector in ["", "#ready"] {
+                let (script, sent) = Script::new(goes_on_to_the_ninth(
+                    Served {
+                        timers: vec![Timer {
+                            at: 60_000,
+                            events: vec![],
+                        }],
+                        selector_at: 1000,
+                        ..Served::default()
+                    },
+                    800,
+                    asks.clone(),
+                    |_| None,
+                ));
+                let mut cdp = Cdp::new(Box::new(script));
+                let mut opts = options("http://example.org/start");
+                opts.wait_selector = selector.into();
+                let page = read(&mut cdp, &opts, deadline()).unwrap();
+                assert_eq!(page.text, "Document 9.", "{selector:?}");
+                let trace = ["http://example.org/start: not loaded again"];
+                assert_eq!(page.refused, trace[..usize::from(noted)]);
+                let commands = sent.lock().unwrap();
+                assert_eq!(documents(&commands), (2, 1));
+                assert!(sent_with(&commands, "Page.reload").is_empty());
+                assert!(!commands.iter().any(is_question));
+            }
+        }
+    }
+
+    /// The same browser, for a page that asks for `url` as well while it is on its way. The engine
+    /// holds that request so many milliseconds before the next document is there, or when it has
+    /// shown it when that is 0. The document takes longer to load than a page is quiet.
+    fn asked_before_it_was_left(
+        mut inner: impl FnMut(&Value) -> Vec<Value>,
+        url: &'static str,
+        before: u64,
+    ) -> impl FnMut(&Value) -> Vec<Value> {
+        move |command: &Value| {
+            let mut out = inner(command);
+            if command["params"]["requestId"] == "f-9" {
+                let mut asks = document_request(10, url);
+                for message in &mut asks {
+                    message["after"] = json!(700 - before);
+                }
+                let [asked, held] = asks;
+                let shown = |m: &Value| m["method"] == "Page.frameNavigated";
+                let at = out.iter().position(shown).unwrap();
+                for message in &mut out[at + 1..] {
+                    message["after"] = json!(1400);
+                }
+                out.insert(at + 1, held);
+                out.insert(at, asked);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn what_a_page_asked_for_before_it_was_left_is_no_move_of_the_next_one() {
+        // A timer of the page asks for it again every few milliseconds, and the frame is on its
+        // way to the second load when it asks for a third. That is one too many, also while the
+        // second is not there yet. The wait goes on for it, though the page that is there has had
+        // its time by then. The document that comes has asked for nothing: it goes on loading,
+        // and is waited for from its own load event.
+        let next = "http://example.org/next";
+        for before in [0, 50] {
+            let asks = document_request(9, next).to_vec();
+            let (script, sent) = Script::new(asked_before_it_was_left(
+                goes_on_to_the_ninth(Served::default(), 200, asks, |_| None),
+                next,
+                before,
+            ));
+            let mut cdp = Cdp::new(Box::new(script));
+            let began = Instant::now();
+            let page = read(&mut cdp, &options(next), deadline()).unwrap();
+            assert_eq!((page.text.as_str(), page.settled), ("Document 9.", "quiet"));
+            assert!(began.elapsed() >= Duration::from_millis(200 + 1400) + QUIET);
+            assert_eq!(page.refused, ["http://example.org/next: not loaded again"]);
+            assert_eq!(documents(&sent.lock().unwrap()), (2, 1));
+        }
+
+        // A browser would go on to any other address it asked for in that moment. One that was
+        // loaded twice is not followed, and what is there is not where the page ends.
+        let (twice, second_load) = loaded_twice();
+        let asks = document_request(9, next).to_vec();
+        let (script, sent) = Script::new(asked_before_it_was_left(
+            goes_on_to_the_ninth(twice, 200, asks, second_load),
+            "http://example.org/start",
+            0,
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+            Err(Failure::Astray { url }) => assert_eq!(url, "http://example.org/start"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 1));
+    }
+
+    #[test]
+    fn a_page_on_its_way_to_an_address_is_not_sent_there_again() {
+        // The page asks for itself before it has been parsed, and once more as its second load is
+        // about to be there. That one is given up, and the fetch does not end with it: the frame
+        // goes on to the second load.
+        let next = "http://example.org/next";
+        let asks = document_request(9, next).to_vec();
+        let mut inner = asked_before_it_was_left(
+            goes_on_to_the_ninth(Served::default(), 60_000, vec![], |_| None),
+            next,
+            50,
+        );
+        let (script, sent) = Script::new(move |command: &Value| {
+            let mut out = inner(command);
+            if command["method"] == "Page.navigate" {
+                out.retain(|m| {
+                    m["method"] != "Page.domContentEventFired"
+                        && m["method"] != "Page.loadEventFired"
+                });
+                out.extend(asks.clone());
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options(next), deadline()).unwrap();
+        assert_eq!(page.text, "Document 9.");
+        assert_eq!(page.refused, ["http://example.org/next: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (2, 1));
+
+        // Another address counts as well while it is on its way. This one was loaded before, so a
+        // second request for it now would be for a third load. The engine need not tell what
+        // became of a request the page gave up for the next.
+        let start = "http://example.org/start";
+        let served = Served {
+            extra: document_request(2, next).to_vec(),
+            ..Served::default()
+        };
+        let (script, sent) = Script::new(asked_before_it_was_left(
+            goes_on_to_the_ninth(served, 60_000, vec![], move |command| {
+                let mut out = vec![json!({ "id": command["id"], "result": {} })];
+                match command["params"]["requestId"].as_str() {
+                    Some("f-2") => {
+                        out.extend(document_shown(2, next));
+                        out.extend(document_request(3, start));
+                    }
+                    Some("f-3") => {
+                        out.extend(document_shown(3, start));
+                        out.extend(document_request(4, "http://example.org/other"));
+                    }
+                    Some("f-4") => out.extend(document_request(9, next)),
+                    _ => return None,
+                }
+                Some(out)
+            }),
+            next,
+            50,
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options(start), deadline()).unwrap();
+        assert_eq!((page.text.as_str(), page.settled), ("Document 9.", "quiet"));
+        assert_eq!(page.refused, ["http://example.org/next: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (5, 1));
+    }
+
+    #[test]
+    fn a_load_that_was_ordered_may_give_way_to_something_else_the_page_does() {
+        let held = Served {
+            timers: vec![Timer {
+                at: 60_000,
+                events: vec![],
+            }],
+            ..Served::default()
+        };
+        let asks = document_request(2, "http://example.org/next").to_vec();
+
+        // The page has a reason and goes on asking for itself. The load the driver orders is
+        // given up for the next of those requests, and that one brings the page.
+        let mut asked_why = 0;
+        let (script, sent) = Script::new(goes_on_to_the_ninth(
+            held.clone(),
+            800,
+            asks.clone(),
+            move |command| {
+                let done = json!({ "id": command["id"], "result": {} });
+                if is_question(command) {
+                    asked_why += 1;
+                    assert_eq!(asked_why, 1, "the page was asked for its reason again");
+                    return Some(vec![
+                        json!({ "id": command["id"], "result": { "result": { "value": true } } }),
+                    ]);
+                }
+                if command["method"] == "Page.reload" {
+                    let [asked, held] = document_request(3, "http://example.org/next");
+                    return Some(vec![done, asked, held]);
+                }
+                if command["params"]["requestId"] == "f-3" {
+                    let [asked, held] = document_request(9, "http://example.org/next");
+                    return Some(vec![done, given_up("L3"), asked, held]);
+                }
+                None
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/next"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 9.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (3, 1));
+        assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
+
+        // The frame shows a document the page made up instead. The fetch ends there, and waits
+        // for no answer to a request that was not made.
+        let (script, _) = Script::new(goes_on_to_the_ninth(held, 800, asks, |command| {
+            let id = &command["id"];
+            if is_question(command) {
+                return Some(vec![
+                    json!({ "id": id, "result": { "result": { "value": true } } }),
+                ]);
+            }
+            (command["method"] == "Page.reload").then(|| {
+                let frame = json!({ "id": "frame", "loaderId": "L7", "url": "about:blank" });
+                vec![
+                    json!({ "id": id, "result": {} }),
+                    event("Page.frameNavigated", json!({ "frame": frame })),
+                    event("Page.loadEventFired", json!({})),
+                ]
+            })
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        assert!(matches!(
+            read(&mut cdp, &options("http://example.org/next"), deadline()),
+            Err(Failure::Navigation { refused: true, .. })
+        ));
+    }
+
     #[test]
     fn a_page_that_goes_elsewhere_as_it_is_asked_for_its_reason_is_not_called_back() {
         // The page asks for itself, and is asked why. It goes elsewhere before it says so: the
@@ -4385,6 +4737,49 @@ pub mod tests {
         let commands = sent.lock().unwrap();
         assert_eq!(documents(&commands), (2, 1));
         assert!(sent_with(&commands, "Page.reload").is_empty());
+    }
+
+    #[test]
+    fn an_address_that_brought_no_document_was_not_loaded() {
+        // The page asks for its download three times. The engine gives each of them up as it sees
+        // that this is no document, and the page stays what it was.
+        let mut inner = browser(Served {
+            after: (2..5)
+                .map(|n| {
+                    let asked = document_request(n, "http://example.org/file");
+                    (n as u64 * 100, asked.to_vec())
+                })
+                .collect(),
+            ..Served::default()
+        });
+        let (script, sent) = Script::new(move |command: &Value| {
+            let mut out = inner(command);
+            if command["method"] == "Fetch.continueRequest" {
+                let id = command["params"]["requestId"].as_str().unwrap();
+                out.extend((id != "f-doc").then(|| given_up(&id.replace("f-", "L"))));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "# Heading\nBody text.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        assert_eq!(documents(&sent.lock().unwrap()), (4, 0));
+
+        // It goes on asking for its next document before the answer to the first request is there.
+        // Each time the engine gives up the request before, and holds some of them only then:
+        // those are no moves at all.
+        let next = "http://example.org/next";
+        let mut asks = asked_over(6, next, 7, next);
+        asks.extend(asked_over(8, next, 9, next));
+        asks.insert(5, given_up("L7"));
+        let (script, sent) =
+            Script::new(goes_on_to_the_ninth(Served::default(), 200, asks, |_| None));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 9.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 2));
     }
 
     #[test]
@@ -4491,18 +4886,20 @@ pub mod tests {
 
     #[test]
     fn an_address_a_redirect_leads_to_counts_once_for_the_move() {
-        // The site answers the n-th request with a redirect to `to`.
-        let redirected = |n: usize, to: &'static str, page: Moving| {
+        // The site answers each request that `which` names with a redirect to `to`.
+        let redirected = |which: fn(usize) -> bool, to: &'static str, page: Moving| {
             let mut inner = moving(page);
-            let mut done = false;
+            let mut done = 0;
             move |command: &Value| {
-                let id = format!("f-{n}");
-                let asked = command["params"]["requestId"] == id;
-                if command["method"] == "Fetch.continueRequest" && asked && !done {
-                    done = true;
-                    let [_, mut hop] = document_request(n, to);
+                let id = command["params"]["requestId"].as_str().unwrap_or("");
+                let n = id.strip_prefix("f-").and_then(|n| n.parse().ok());
+                let n = n.unwrap_or(0);
+                if command["method"] == "Fetch.continueRequest" && n > done && which(n) {
+                    done = n;
+                    // The engine sends the same request on, and a form is not posted again.
+                    let [sent, mut hop] = document_request(n, to);
                     hop["params"]["redirectedRequestId"] = json!(id);
-                    return vec![json!({ "id": command["id"], "result": {} }), hop];
+                    return vec![json!({ "id": command["id"], "result": {} }), sent, hop];
                 }
                 inner(command)
             }
@@ -4511,7 +4908,7 @@ pub mod tests {
         // It sets a cookie and redirects to the same address, and the page then loads itself
         // again to get through. That is the second load of the address, and not the third.
         let (script, sent) = Script::new(redirected(
-            1,
+            |n| n == 1,
             "http://example.org/start",
             Moving {
                 next: |n| (n == 1).then(|| "http://example.org/start".into()),
@@ -4527,7 +4924,7 @@ pub mod tests {
         // It redirects to the page proper, which goes on loading itself again. The redirect
         // brought its first load.
         let (script, sent) = Script::new(redirected(
-            1,
+            |n| n == 1,
             "http://example.org/page",
             Moving {
                 next: |_| Some("http://example.org/page".into()),
@@ -4541,10 +4938,28 @@ pub mod tests {
         assert_eq!(page.refused, ["http://example.org/page: not loaded again"]);
         assert_eq!(documents(&sent.lock().unwrap()), (3, 1));
 
+        // The page proper goes on asking for the address that redirects to it. That one was asked
+        // for twice as well.
+        let (script, sent) = Script::new(redirected(
+            |_| true,
+            "http://example.org/page",
+            Moving {
+                next: |_| Some("http://example.org/start".into()),
+                address: |_| "http://example.org/page",
+                ..Moving::default()
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+            Err(Failure::Astray { url }) => assert_eq!(url, "http://example.org/start"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(documents(&sent.lock().unwrap()), (4, 1));
+
         // It was loaded twice, and goes to an address that redirects back to it. Where the site
         // sends a move is not the page's doing, and is followed.
         let (script, sent) = Script::new(redirected(
-            3,
+            |n| n == 3,
             "http://example.org/start",
             Moving {
                 next: |n| match n {
@@ -4560,6 +4975,38 @@ pub mod tests {
         assert_eq!(page.text, "Document 3.");
         assert!(page.refused.is_empty(), "{:?}", page.refused);
         assert_eq!(documents(&sent.lock().unwrap()), (4, 0));
+
+        // The page posts a form, and the site redirects from there to the page proper. That one
+        // is what a load of its address brings: when a timer loads it again, it is read as it
+        // stands.
+        let (script, sent) = Script::new(redirected(
+            |n| n == 2,
+            "http://example.org/page",
+            Moving {
+                next: |n| {
+                    let form = "http://example.org/form";
+                    let page = "http://example.org/page";
+                    Some(if n == 1 { form } else { page }.into())
+                },
+                after: |n| if n == 1 { 0 } else { 700 },
+                posts: |n| n == 1,
+                address: |n| {
+                    if n == 1 {
+                        ""
+                    } else {
+                        "http://example.org/page"
+                    }
+                },
+                ..Moving::default()
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(8);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
+        assert_eq!(page.refused, ["http://example.org/page: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 1));
     }
 
     #[test]
