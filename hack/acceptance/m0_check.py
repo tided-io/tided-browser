@@ -245,10 +245,25 @@ def _():
         a = run({"source": "/closemove.html?%d" % ms})
         fetched(a)
         assert a.text() in ("Before.\n", "Early text.\nLate text.\n"), (ms, a.text())
+    # A request that the page left open is not waited for: the engine tells of no end to it.
+    a = run({"source": "/leaving.html"})
+    fetched(a)
+    eq((a.text(), a.trace["settled"]), (STATIC_TEXT, "quiet"), "left with a request open")
+    assert a.trace["waited_ms"] < 1500, a.trace["waited_ms"]
     # A page that was held for the selector and not for its timer leaves that wait to the next.
     a = run({"source": "/stopover.html", "wait_selector": "#notice"})
     fetched(a)
     eq((a.get("final_url"), a.text()), (SITE + "/timer.html", NOTICE_TEXT), "moved after a timer")
+
+
+@case("a frame in the page is no move of the page")
+def _():
+    # The page adds the frame after it has loaded. Its document goes on to one that takes 2.5 s to
+    # answer: until then the page is not quiet, and it has its 3 s.
+    a = run({"source": "/framed.html"})
+    fetched(a)
+    eq((a.get("final_url"), a.text(), a.trace["refused"]), (SITE + "/framed.html", "Tide report.\n", []), "framed")
+    assert a.trace["waited_ms"] < 4500, a.trace["waited_ms"]
 
 
 def loads(path, request):
@@ -264,6 +279,15 @@ def _():
     a, n = loads("/reload.html", {})
     fetched(a)
     eq((n, a.text(), a.trace["refused"]), (2, "Tide report.\nLoad 2.\n", [SITE + "/reload.html: not loaded again"]), "at once")
+    # As it has been parsed, and before it has loaded: it is all there.
+    a, n = loads("/reloadparsed.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (2, "Tide report.\nLoad 2.\n", [SITE + "/reloadparsed.html: not loaded again"]), "once parsed")
+    # The load that a redirect brings is one of the two.
+    before = hits()["paths"]["/reload.html"]
+    a = run({"source": "/toreload"})
+    fetched(a)
+    eq((hits()["paths"]["/reload.html"] - before, a.text()), (2, "Tide report.\nLoad 2.\n"), "behind a redirect")
     # From a timer that is waited for: the page had gone quiet before, and is read as it stands.
     # The cookie it came with is no reason to load it again.
     a, n = loads("/reloadslow.html", {})
@@ -308,6 +332,11 @@ def _():
     a, n = loads("/form.html", {})
     fetched(a)
     eq((n, a.text(), a.trace["refused"]), (2, "Tide report.\n", []), "a form")
+    # A form that brings no document leaves the page what it was: the page then asks for itself
+    # from a timer, and is read as it stands.
+    a, n = loads("/reloadform.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (1, "Tide report.\nLoad 1.\n", [SITE + "/reloadform.html: not loaded again"]), "a form that brings nothing")
 
 
 @case("a page that keeps sending its frame on is a failure, never content")

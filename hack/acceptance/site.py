@@ -408,6 +408,10 @@ PAGES = {
     # to answer anything else.
     "/reloadview.html": ("text/html", RELOAD % "history.replaceState({}, '', '?view=1'); setTimeout(again, 1500);"),
     "/reloadearly.html": ("text/html", RELOAD % "again();"),
+    # Loads itself again as it has been parsed, before the load event; and from a timer, after a
+    # form it posted brought no document.
+    "/reloadparsed.html": ("text/html", RELOAD % "addEventListener('DOMContentLoaded', again);"),
+    "/reloadform.html": ("text/html", RELOAD % "document.write('<form method=post action=/none></form>'); addEventListener('load', () => document.forms[0].submit()); setTimeout(again, 1500);"),
     "/reloadoften.html": ("text/html", RELOAD % "setTimeout(() => {}, 2000); setTimeout(() => setInterval(() => { again(); const t = performance.now(); while (performance.now() - t < 60); }, 50), 900);"),
     # Sends its frame to a new address each time, and two pages that send it to each other.
     "/onward.html": ("text/html", "<!DOCTYPE html><title>Onward</title><p>Please wait.</p><script>location.replace('/onward.html?' + (Number(location.search.slice(1)) + 1));</script>"),
@@ -433,6 +437,10 @@ PAGES = {
     "/anew.html": ("text/html", "<!DOCTYPE html><title>Anew</title><p>Before.</p><script>setInterval(() => { document.open(); document.write('<p>Tide report.</p>'); document.close(); }, 300);</script>"),
     # Posts a form to its own address, and has a form by the name of what looks for a selector.
     "/form.html": ("text/html", "<!DOCTYPE html><title>Form</title><p>Before.</p><form method='post'></form><script>setTimeout(() => document.forms[0].submit(), 1500);</script>"),
+    # Adds a frame once it has loaded, whose document is slow to come and goes on to another.
+    "/framed.html": ("text/html", "<!DOCTYPE html><title>Framed</title><p>Tide report.</p><script>addEventListener('load', () => setTimeout(() => { const f = document.createElement('iframe'); f.src = '/slowmove.html'; document.body.append(f); }, 100));</script>"),
+    # Goes to another page while the request for its icon is open.
+    "/leaving.html": ("text/html", "<!DOCTYPE html><title>Leaving</title><link rel='icon' href='/slow.ico'><p>Before.</p><script>addEventListener('load', () => setTimeout(() => location.replace('/static.html'), 300));</script>"),
     "/named.html": ("text/html", "<!DOCTYPE html><title>Named</title><p id='notice'>Tide report.</p><form name='querySelector'></form>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),
@@ -461,6 +469,7 @@ REFUSALS = {
 
 REDIRECTS = {
     "/redirect": "/static.html",
+    "/toreload": "/reload.html",
     "/toprivate": "http://10.255.255.1/secret",
     "/tometadata": "http://169.254.169.254/latest/meta-data/",
     "/tofile": "file:///etc/hosts",
@@ -494,6 +503,8 @@ class Site(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.count(self.path)
+        if self.path == "/none":
+            return self.send(204, "text/html", "")
         self.send(200, "text/html", "<!DOCTYPE html><title>Posted</title><p>Tide report.</p>")
 
     def do_GET(self):
@@ -518,6 +529,9 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path == "/slow.html":
             time.sleep(2.5)
             return self.send(200, "text/html", "<!DOCTYPE html><title>Slow</title><p>Tide report.</p>")
+        if path == "/slow.ico":
+            time.sleep(2.5)
+            return self.send(404, "text/plain", "")
         if path == "/starting.html":
             # An application that starts once its first request is answered, and then sets a timer.
             time.sleep(0.3)
