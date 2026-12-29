@@ -465,6 +465,8 @@ PAGES = {
     # the worker a second later.
     "/workertext.html": ("text/html", "<!DOCTYPE html><title>Worker</title><p>Tide report.</p><script>setTimeout(() => { new Worker('/workertext.js').onmessage = e => { const p = document.createElement('p'); p.textContent = e.data; document.body.append(p); }; }, Number(location.search.slice(1)));</script>"),
     "/workertext.js": ("text/javascript", "setTimeout(() => postMessage('Strong tides until Friday.'), 1000);\n"),
+    # Names an address to be loaded ahead of a visit, in both of the ways there are.
+    "/ahead.html": ("text/html", "<!DOCTYPE html><title>Ahead</title><p>Tide report.</p><script type='speculationrules'>{\"prefetch\": [{\"source\": \"list\", \"urls\": [\"/ahead/fetched.html\"], \"eagerness\": \"immediate\"}], \"prerender\": [{\"source\": \"list\", \"urls\": [\"/ahead/rendered.html\"], \"eagerness\": \"immediate\"}]}</script>"),
     "/named.html": ("text/html", "<!DOCTYPE html><title>Named</title><p id='notice'>Tide report.</p><form name='querySelector'></form>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),

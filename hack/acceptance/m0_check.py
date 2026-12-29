@@ -447,6 +447,18 @@ def _():
     assert "connected" in canary_record(a), canary_record(a)
 
 
+@case("a page loads nothing ahead of a visit")
+def _():
+    # The page names two addresses to be loaded before anyone goes there. The engine asks for
+    # such an address outside the page, where the request is neither held nor counted.
+    before = hits()["paths"]
+    a = run({"source": "/ahead.html"})
+    fetched(a)
+    asked = {p: n - before.get(p, 0) for p, n in hits()["paths"].items() if n > before.get(p, 0)}
+    assert "/ahead.html" in asked and not any(p.startswith("/ahead/") for p in asked), asked
+    assert sum(asked.values()) <= a.trace["requests"], (asked, a.trace["requests"])
+
+
 @case("a script from another host the page asks for is loaded")
 def _():
     a = run({"source": "/cross.html"})
