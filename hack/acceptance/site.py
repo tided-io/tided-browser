@@ -376,6 +376,8 @@ PAGES = {
     # Goes to another page once, which goes back to it.
     "/forth.html": ("text/html", "<!DOCTYPE html><title>Forth</title><p>Tide report.</p><script>if (!sessionStorage.went) { sessionStorage.went = 1; setTimeout(() => { location.href = '/return.html'; }, 50); }</script>"),
     "/return.html": ("text/html", "<!DOCTYPE html><title>Back</title><p>Before.</p><script>setTimeout(() => history.back(), 50);</script>"),
+    # Writes itself anew for as long as it is shown. The engine reports a load each time.
+    "/anew.html": ("text/html", "<!DOCTYPE html><title>Anew</title><p>Before.</p><script>setInterval(() => { document.open(); document.write('<p>Tide report.</p>'); document.close(); }, 300);</script>"),
     # Posts a form to its own address.
     "/form.html": ("text/html", "<!DOCTYPE html><title>Form</title><p>Before.</p><form method='post'></form><script>setTimeout(() => document.forms[0].submit(), 1500);</script>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),

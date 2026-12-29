@@ -400,6 +400,14 @@ def _():
     assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
 
 
+@case("a page that writes itself anew without end is read")
+def _():
+    a = run({"source": "/anew.html"})
+    fetched(a)
+    eq(a.text(), "Tide report.\n", "text")
+    assert a.trace["waited_ms"] < 5000, a.trace["waited_ms"]
+
+
 @case("a page that never goes quiet is read when its time is up")
 def _():
     started = time.time()
