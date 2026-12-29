@@ -328,6 +328,30 @@ CELLS = """<!DOCTYPE html>
 </body></html>
 """
 
+# What a page holds and shows nowhere, in the less common ways: a box whose content the engine
+# skips, a child that no slot of a closed shadow tree takes, a slot that is passed on to another
+# and hidden, and the text in a bar, which is for an engine that draws none.
+UNSEEN = """<!DOCTYPE html>
+<html><head><title>Berths</title></head>
+<body>
+<p style="content-visibility: hidden">A skipped box.</p>
+<tide-closed><p>No slot takes this.</p><p slot="note">Moor at berth 4.</p></tide-closed>
+<tide-outer>A hidden slot has this.</tide-outer>
+<p>Filled: <progress value="4" max="10">4 of 10</progress><meter value="4" max="10">4 of 10</meter></p>
+<p><button>Book a berth</button></p>
+<script>
+for (const [name, mode, html] of [
+  ['tide-closed', 'closed', '<slot name="note"></slot>'],
+  ['tide-inner', 'open', '<p><slot></slot></p>'],
+  ['tide-outer', 'open', '<tide-inner><slot hidden></slot></tide-inner>'],
+]) {
+  customElements.define(name, class extends HTMLElement {
+    constructor() { super(); this.attachShadow({mode}).innerHTML = html; }
+  });
+}
+</script></body></html>
+"""
+
 # An <aside> that is a piece of the page's text and one that stands beside it, by what marks the
 # main part of the page: <main>, its role, an <article>, a <main> in a shadow tree or around one, or
 # nothing. A page that marks none has its limits too: the share of the links, in any script and
@@ -395,6 +419,7 @@ at.textContent = 'At the bottom.';
 PAGES = {
     **{"/asides/%s.html" % k: ("text/html; charset=utf-8", "<!DOCTYPE html><html><head><title>Asides</title></head><body>%s</body></html>" % v) for k, v in ASIDES.items()},
     "/cells.html": ("text/html", CELLS),
+    "/unseen.html": ("text/html", UNSEEN),
     "/names.html": ("text/html", NAMES),
     "/halves.html": ("text/html", HALVES),
     "/deep.html": ("text/html", DEEP),

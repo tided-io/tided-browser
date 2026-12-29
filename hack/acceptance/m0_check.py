@@ -603,8 +603,11 @@ def _():
     eq(a.text(), "## Shadow heading\nSlotted text\n```\nlet berth = 4;\n  let tide = 6.1;\n```\n```\nlet tide = 6.1;\n```\n", "text")
 
 
-@case("what is hidden or left out is left out inside a table cell and preformatted text too")
+@case("what a page does not show is left out, inside a table cell and preformatted text too")
 def _():
+    a = run({"source": "/unseen.html"})
+    fetched(a)
+    eq((a.text(), a.trace.get("reader")), ("Moor at berth 4.\nFilled:\nBook a berth\n", "script"), "unseen")
     a = run({"source": "/cells.html"})
     fetched(a)
     eq(a.text(), "Port | Height\nDover | 6.1 m\nCalais | 7.0 m\n## Left column\nLeft text.\n## Right column\n- One\n- Two\n```\nfirst\n  second\n```\n", "text")
