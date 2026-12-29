@@ -261,8 +261,10 @@ struct Timers {
     seen_at: Option<Instant>,
     /// Whether the count has been closed to timers that no counted timer's callback set.
     closed: bool,
-    /// Whether an earlier document of this fetch held the wait open with its timers. The timers
-    /// of the documents after it are not counted.
+    /// Whether the page would have been read by now but for its timers.
+    held: bool,
+    /// Whether an earlier document of this fetch was held for its timers. The timers of the
+    /// documents after it are not counted.
     spent: bool,
 }
 
@@ -271,12 +273,6 @@ impl Timers {
     /// answer yet.
     fn unfinished(&self) -> bool {
         self.pending || !self.owed.is_empty()
-    }
-
-    /// Whether the wait has gone on for a counted timer: past the moment the page first went
-    /// quiet, or past the time a page has to do so.
-    fn held(&self) -> bool {
-        self.closed && self.seen_at.is_some()
     }
 
     /// A request was answered, or ended without an answer. When it began as a counted timer ran,
@@ -411,7 +407,7 @@ impl Run<'_> {
                     // page that is on its way to another document: so its request is given up,
                     // and the wait asks.
                     Verdict::Go(_)
-                        if loads && !ours && self.timers.held() && self.net.shows(&url) =>
+                        if loads && !ours && self.timers.held && self.net.shows(&url) =>
                     {
                         self.net.again = Some(url.clone());
                         Verdict::Stay(None)
@@ -561,7 +557,7 @@ impl Run<'_> {
                             self.net.dom_ready = false;
                             self.net.nav_started = now;
                             self.timers = Timers {
-                                spent: self.timers.spent || self.timers.held(),
+                                spent: self.timers.spent || self.timers.held,
                                 ..Timers::default()
                             };
                         }
@@ -922,6 +918,7 @@ impl Run<'_> {
                     if found && quiet && !self.timers.pending && !ran_lately {
                         return Ok(self.ended("quiet", named(found), at));
                     }
+                    self.timers.held |= waited >= settle || (found && quiet);
                 }
                 None if now.duration_since(self.net.nav_started) >= LOAD_TIMEOUT => {
                     if self.net.dom_ready {
@@ -1628,7 +1625,9 @@ pub mod tests {
         /// Where the n-th document sends the frame, counted from 1.
         next: fn(usize) -> Option<String>,
         /// How many milliseconds after it loaded it does so: from a timer the driver counts, or
-        /// as it loads when this is 0.
+        /// as it loads when this is 0. `AT_CLOSE` is a page whose timer has run and that is
+        /// sent on by something else, at the moment the driver closes its count. The engine
+        /// then keeps that look, and the next document answers it.
         after: fn(usize) -> u64,
         /// Whether it does so before it has loaded. The engine then sends no load event for it.
         early: bool,
@@ -1643,6 +1642,8 @@ pub mod tests {
         /// Whether the n-th document has a reason to be loaded again.
         has_reason: fn(usize) -> bool,
     }
+
+    const AT_CLOSE: u64 = u64::MAX;
 
     impl Default for Moving {
         /// A page that stays where it is.
@@ -1696,6 +1697,9 @@ pub mod tests {
         let mut loaded: Option<Instant> = None;
         // When the document the frame is on its way to is there.
         let mut arrives = Instant::now();
+        // The look the engine keeps for it, and how often the document that is shown was looked at.
+        let mut kept: Option<Value> = None;
+        let mut looked = 0;
         move |command: &Value| {
             assert!(
                 command["method"] != "Runtime.evaluate" || arrives <= Instant::now(),
@@ -1753,6 +1757,10 @@ pub mod tests {
                     out.extend(navigation.take().map(|id: u64| {
                         json!({ "id": id, "result": { "frameId": "frame", "loaderId": "L1" } })
                     }));
+                    looked = 0;
+                    out.extend(kept.take().map(|id| {
+                        json!({ "id": id, "result": { "result": { "type": "object", "value": [loaded.is_some() as u8, 0] } } })
+                    }));
                     out.push(event(
                         "Network.loadingFinished",
                         json!({ "requestId": format!("L{n}") }),
@@ -1767,10 +1775,18 @@ pub mod tests {
                     vec![reply(json!({})), given_up(&format!("L{n}"))]
                 }
                 ("Runtime.evaluate", _) if is_look(command) => {
-                    let due =
-                        |at: Instant| at.elapsed() >= Duration::from_millis((page.after)(shown));
+                    let after = (page.after)(shown);
+                    looked += 1;
                     let count = match loaded {
-                        Some(at) if due(at) => {
+                        Some(_) if after == AT_CLOSE => {
+                            if expression(command).contains("t.open = false") {
+                                loaded = None;
+                                goes_to = (page.next)(shown);
+                                kept = Some(json!(id));
+                            }
+                            [0, u8::from(looked > 1)]
+                        }
+                        Some(at) if at.elapsed() >= Duration::from_millis(after) => {
                             loaded = None;
                             goes_to = (page.next)(shown);
                             [0, 1]
@@ -1778,9 +1794,12 @@ pub mod tests {
                         Some(_) => [1, 0],
                         None => [0, 0],
                     };
-                    vec![reply(
-                        json!({ "result": { "type": "object", "value": count } }),
-                    )]
+                    let answer = reply(json!({ "result": { "type": "object", "value": count } }));
+                    if kept.is_some() {
+                        vec![]
+                    } else {
+                        vec![answer]
+                    }
                 }
                 ("Runtime.evaluate", _) if is_reading(command) => {
                     let value = json!({ "title": "", "text": format!("Document {shown}."), "truncated": false,
@@ -2637,6 +2656,18 @@ pub mod tests {
         let page = read(&mut cdp, &opts, deadline()).unwrap();
         assert_eq!(page.text, "Document 3.");
         assert_eq!(documents(&sent.lock().unwrap()), (3, 0));
+
+        // Nor does one whose timers ran while its network was still busy. It would have been
+        // read no sooner without them.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |n| (n < 3).then(|| format!("http://example.org/{n}")),
+            after: |n| if n == 1 { AT_CLOSE } else { 700 },
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 3.");
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 0));
     }
 
     #[test]
@@ -3117,13 +3148,15 @@ pub mod tests {
 
     #[test]
     fn a_page_held_for_its_timers_is_loaded_again_only_for_a_reason() {
-        // The page goes quiet, and 700 ms after it loaded a timer loads it again.
+        // The page goes quiet, and 700 ms after it loaded a timer loads it again. That is well
+        // inside the time it has to go quiet: being quiet is what it would have been read for.
         let again = || Moving {
             next: |_| Some("http://example.org/start".into()),
             after: |_| 700,
             ..Moving::default()
         };
         let mut opts = options("http://example.org/start");
+        opts.settle = Duration::from_millis(1500);
         opts.deferred = Duration::from_secs(8);
 
         // It is read as it stands, and is not waited for any longer than its timer.
@@ -3161,10 +3194,15 @@ pub mod tests {
         let page = read(&mut cdp, &opts, deadline()).unwrap();
         assert_eq!(page.text, "Document 2.");
         assert!(page.refused.is_empty(), "{:?}", page.refused);
-        assert_eq!(documents(&sent.lock().unwrap()), (2, 1));
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (2, 1));
+        assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
+        drop(commands);
 
         // An element that is waited for and is not there is a reason, and the page is not asked
-        // for another.
+        // for another. Without that element the page is not quiet, so here the timer comes after
+        // the time it has.
+        opts.settle = Duration::from_millis(600);
         let (script, sent) = Script::new(moving(Moving {
             has_element: |n| n == 2,
             ..again()
@@ -3178,6 +3216,7 @@ pub mod tests {
         );
         let commands = sent.lock().unwrap();
         assert_eq!(documents(&commands), (2, 1));
+        assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
         assert!(!commands.iter().any(is_question));
     }
 
