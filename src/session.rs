@@ -170,6 +170,9 @@ struct Net {
     json: Vec<String>,
     /// The document the top frame shows, by the id of the request that loaded it.
     committed: Option<String>,
+    /// The address it shows there, without a fragment: its own, or one its scripts put in place
+    /// of it. A page that loads itself again asks for this one.
+    address: String,
     /// The address the engine could not load, when the frame shows its error page for it.
     unreachable: Option<String>,
     /// The requests for a document of the top frame, and the engine's word on the last that failed.
@@ -218,15 +221,9 @@ impl Net {
             || (loads && self.asked.iter().filter(|a| *a == url).count() >= MAX_LOADS)
     }
 
-    /// Whether the document the frame shows is what a load of `url` brought.
+    /// Whether a load of `url` is the page loading itself again.
     fn shows(&self, url: &str) -> bool {
-        let address = |raw: &str| raw.split('#').next().map(str::to_string);
-        !self.posted
-            && self
-                .committed
-                .as_ref()
-                .and_then(|id| self.responses.get(id))
-                .is_some_and(|seen| address(&seen.url) == address(url))
+        !self.posted && self.address == url
     }
 
     /// Names a request that was not let through in the trace, once for each reason.
@@ -566,6 +563,7 @@ impl Run<'_> {
                         self.net.committed = Some(loader);
                         self.net.moving = None;
                     }
+                    self.net.address = text(&frame["url"]);
                     // Set when the frame shows the engine's own page for an address it could
                     // not load.
                     self.net.unreachable = frame["unreachableUrl"]
@@ -573,6 +571,12 @@ impl Run<'_> {
                         .filter(|u| !u.is_empty())
                         .map(str::to_string);
                 }
+            }
+            "Page.navigatedWithinDocument"
+                if params["frameId"].as_str() == Some(self.net.frame.as_str()) =>
+            {
+                let url = text(&params["url"]);
+                self.net.address = url.split('#').next().unwrap_or("").to_string();
             }
             // A page that writes itself anew, as with `document.open`, fires the event again. It
             // is still one document, and has the time of one.
@@ -1031,6 +1035,7 @@ pub fn read(
         responses: HashMap::new(),
         json: Vec::new(),
         committed: None,
+        address: String::new(),
         unreachable: None,
         document_requests: HashSet::new(),
         document_error: None,
@@ -1652,6 +1657,8 @@ pub mod tests {
         takes: fn(usize) -> u64,
         /// Whether the answer to the n-th request is one the engine shows no document for.
         none: fn(usize) -> bool,
+        /// The address the n-th document puts in place of its own as it loads, or nothing.
+        address: fn(usize) -> &'static str,
         /// Whether the n-th document has the element a selector asks for.
         has_element: fn(usize) -> bool,
         /// Whether the n-th document has a reason to be loaded again.
@@ -1671,6 +1678,7 @@ pub mod tests {
                 posts: |_| false,
                 takes: |_| 0,
                 none: |_| false,
+                address: |_| "",
                 has_element: |_| true,
                 has_reason: |_| false,
             }
@@ -1781,6 +1789,18 @@ pub mod tests {
                         "Network.loadingFinished",
                         json!({ "requestId": format!("L{n}") }),
                     ));
+                    // A frame inside the page has an address of its own.
+                    for (frame, url) in [
+                        ("frame", (page.address)(shown)),
+                        ("inner", "about:srcdoc#x"),
+                    ] {
+                        if !url.is_empty() {
+                            out.push(event(
+                                "Page.navigatedWithinDocument",
+                                json!({ "frameId": frame, "url": url }),
+                            ));
+                        }
+                    }
                     if goes_to.is_none() || !page.early {
                         out.push(event("Page.domContentEventFired", json!({})));
                         out.push(event("Page.loadEventFired", json!({})));
@@ -3250,6 +3270,49 @@ pub mod tests {
         assert_eq!(documents(&commands), (2, 1));
         assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
         assert!(!commands.iter().any(is_question));
+    }
+
+    #[test]
+    fn a_page_is_at_the_address_its_scripts_gave_it() {
+        // The page put another address in place of its own, and a timer loads it again there.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |_| Some("http://example.org/start?view=1".into()),
+            after: |_| 700,
+            address: |_| "http://example.org/start?view=1#latest",
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(8);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.final_url.as_str()),
+            ("Document 1.", "http://example.org/start")
+        );
+        assert_eq!(documents(&sent.lock().unwrap()), (1, 1));
+
+        // One that asks for the address it came from goes to another page than the one it is at.
+        // The driver follows it there, and orders no load of its own: that would bring the page
+        // at the address it shows.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/start".into()),
+            after: |_| 700,
+            address: |n| {
+                if n == 1 {
+                    "http://example.org/step/2"
+                } else {
+                    ""
+                }
+            },
+            has_reason: |_| true,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (2, 0));
+        assert!(sent_with(&commands, "Page.reload").is_empty());
     }
 
     #[test]
