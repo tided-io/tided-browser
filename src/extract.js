@@ -154,7 +154,7 @@
       if (leftOut(n)) return;
       if (nameOf(n) === 'br') { out += '\n'; return; }
       if (at >= MAX_DEPTH) { deep = true; return; }
-      for (const child of childrenOf(n)) walk(child, at + 1);
+      for (const child of kids(n)) walk(child, at + 1);
     };
     for (const child of childrenOf(node)) walk(child, level);
     return out;
