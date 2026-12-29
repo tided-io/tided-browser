@@ -16,6 +16,7 @@ This repository follows Conventional Commits and authoritative milestone trackin
 - **A page that moves on as it is read:** a page that sent its frame on in the moment the driver read it failed as `render_failed`. The frame now stays on the document that is read. A page on its way to an address that was slow to answer failed the same way; it is now read where it arrives.
 - **A page that is gone back to:** a page whose script went to another one and back (`history.back()`) was a `timeout` after 30 s. It is read.
 - **A page that writes itself anew:** a page that did so again and again (`document.open`) was waited for from the start each time, until the time for the fetch ran out. The wait now starts at its first load event.
+- **A form whose controls are named like its own properties:** a form with a control named `hidden` was taken for hidden, and its text was left out. A control's name no longer changes how a form is read.
 - **The count of requests in the trace:** `requests` had the refused and the skipped ones in it. It now counts those that were let through, as the contract says.
 
 ### Added
@@ -26,6 +27,6 @@ This repository follows Conventional Commits and authoritative milestone trackin
 - **Typed failures:** `invalid_request`, `blocked_host`, `no_browser`, `too_large`, `redirect_refused`, `content_type_mismatch`, `tls_failure`, `dns_failure`, `connection_failed`, `timeout`, `render_failed`, each with the keeper's outcome class.
 - **A supervisor:** the browser runs under a second copy of the driver that ends it and removes its profile when the driver ends for any reason, a kill included.
 - **A run trace:** one `tided.browser-trace/v1` line on standard error with the browser version, how the page settled, which reader produced the text, and every connection the browser asked for.
-- **Gates:** `hack/acceptance/m0.sh` (43 cases with a real browser on a loopback site) and `hack/acceptance/m0_keeper.sh` (the same driver under a TIDED keeper), run by `sh hack/ci.sh`.
+- **Gates:** `hack/acceptance/m0.sh` (44 cases with a real browser on a loopback site) and `hack/acceptance/m0_keeper.sh` (the same driver under a TIDED keeper), run by `sh hack/ci.sh`.
 - **README modules:** the README's header, navigation, cards, section banners, flow diagram, table and callout are self-hosted SVG modules in `brand/readme/`, rendered from `brand/readme/spec.json` with markframe. Its sentences, commands and links stay plain Markdown.
 - **A review record:** `docs/design/m0-review.md` holds the independent review of the first build (one blocker, five major and two minor findings), the change made for each, and the unit test or gate case that holds it.
