@@ -303,6 +303,38 @@ CELLS = """<!DOCTYPE html>
 </body></html>
 """
 
+# An <aside> that is a piece of the page's text and one that stands beside it, by what marks the
+# main part of the page: <main>, its role, an <article>, a <main> in a shadow tree or around one, or
+# nothing. A page that marks none has its limits too: the share of the links, in any script and
+# through a slot, and a page that is still an empty shell or was one.
+ASIDES = {
+    "main": '<article><aside>Teaser.</aside></article><main><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside>'
+            '<pre>06:12 <aside>high water</aside></pre></main><aside>Sponsored.</aside><pre>06:40<aside>Sponsored.</aside></pre>',
+    "role": '<aside>Sponsored.</aside><div role=" Main"><p>Moor at berth 4.</p><aside><aside>Caution: the ramp is steep.</aside></aside></div>',
+    "article": '<svg><slot></slot></svg><article><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside></article><aside>Latest posts.</aside>',
+    "shadow": '<aside>Sponsored.</aside><tide-page><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside></tide-page><script>'
+              "customElements.define('tide-page', class extends HTMLElement { constructor() { super();"
+              " this.attachShadow({mode: 'open'}).innerHTML = '<main><slot></slot></main>'; } });</script>",
+    "host": '<main><p>Moor at berth 4.</p><tide-note></tide-note></main><aside>Sponsored.</aside><script>'
+            "customElements.define('tide-note', class extends HTMLElement { constructor() { super();"
+            " this.attachShadow({mode: 'open'}).innerHTML = '<aside>Caution: the ramp is steep.</aside>'; } });</script>",
+    "none": '<template><main></main></template><h1>Releases</h1><aside><article><p>Latest release: <a href="/7.4">7.4</a></p></article></aside>'
+            '<aside><p>Topics</p><a href="/a">Mooring and berths</a> <a href="/b">Tides and weather</a><span hidden>A hidden word on every topic of the list.</span></aside>',
+    "form": '<aside>Sponsored.</aside><main><form><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside>'
+            '<input name="parentNode"><input name="assignedSlot"><input name="getAttribute"></form></main>',
+    "share": '<h1>Tides</h1><aside>Also: <a href="/a">Tides of July 4</a></aside><aside>Also: <a href="/b">Tides of July 14</a></aside>'
+             '<aside><a href="/c">\u5165\u6e2f\u6642\u523b\u8868</a> <a href="/d">\u6f6e\u4f4d\u3068\u5929\u6c17</a></aside>',
+    "slot": '<h1>Berths</h1><tide-topics><a href="/a">Mooring and berths</a> <a href="/b">Tides and weather</a> <a href="/c">Harbour dues</a></tide-topics><script>'
+            "customElements.define('tide-topics', class extends HTMLElement { constructor() { super();"
+            " this.attachShadow({mode: 'open'}).innerHTML = '<aside><p>More</p><slot></slot></aside>'; } });</script>",
+    "shell": '<aside>Berth 4 is closed. <a href="/a">Why</a> <a href="/b">When</a></aside><div id="root">Loading</div><script type=" Text/JavaScript ">/* The page never comes. */</script>',
+    "bare": '<aside>Berth 4 is closed. <a href="/a">Why</a> <a href="/b">Till</a> <a href="/c">Next</a></aside><div id="root"></div><script>/* Nor here. */</script>',
+    "built": '<aside>Berth 4 is closed.</aside><div id="root"></div><script>'
+             "document.getElementById('root').textContent = 'High water at noon. '.repeat(30);</script>",
+    "linked": '<aside>Berth 4 is closed.</aside><p><a href="/a">Tides</a> <a href="/b">Berths</a> <a href="/c">Dues</a></p><script>/* Short, and there. */</script>',
+    "data": '<aside>Berth 4 is closed.</aside><p>Tides</p><script type="application/json">{"berth": 4}</script>',
+}
+
 # A form whose controls have the names of its own properties. The engine answers with the control
 # where a script asks the form for one of them.
 NAMES = """<!DOCTYPE html>
@@ -336,6 +368,7 @@ at.textContent = 'At the bottom.';
 """
 
 PAGES = {
+    **{"/asides/%s.html" % k: ("text/html; charset=utf-8", "<!DOCTYPE html><html><head><title>Asides</title></head><body>%s</body></html>" % v) for k, v in ASIDES.items()},
     "/cells.html": ("text/html", CELLS),
     "/names.html": ("text/html", NAMES),
     "/halves.html": ("text/html", HALVES),
