@@ -174,6 +174,9 @@ struct Net {
     frame: String,
     /// The requests that have begun and not ended, with when each began.
     in_flight: HashMap<String, Instant>,
+    /// The requests that no document makes, such as the one for a worker's script. The page may be
+    /// told neither of the answer to one nor of its end.
+    apart: HashSet<String>,
     finished: HashSet<String>,
     responses: HashMap<String, Seen>,
     json: Vec<String>,
@@ -496,8 +499,17 @@ impl Run<'_> {
             }
             "Network.requestWillBeSent" => {
                 let id = text(&params["requestId"]);
+                self.net.last = Some(now);
                 // A redirect sends the same request again: it began when it was first sent.
                 let began = *self.net.in_flight.entry(id.clone()).or_insert(now);
+                // What a worker does can change the page at any time, so the page is not quiet
+                // while the request for its script is open. It is no work of a timer, whoever
+                // started the worker: the wait would go on past `settle` for an end that the
+                // page is not told of.
+                if params["loaderId"].as_str() == Some("") {
+                    self.net.apart.insert(id);
+                    return Ok(());
+                }
                 // A document of the top frame. An engine that names no frame here is taken to
                 // mean the top one.
                 if params["type"].as_str() == Some("Document")
@@ -517,7 +529,6 @@ impl Run<'_> {
                 if began == now && self.timers.owed_until.is_some_and(|until| now < until) {
                     self.timers.owed.insert(id);
                 }
-                self.net.last = Some(now);
             }
             "Network.responseReceived" => {
                 let id = text(&params["requestId"]);
@@ -821,7 +832,8 @@ impl Run<'_> {
             // quiet period from here.
             let timers = &mut self.timers;
             for (id, began) in &self.net.in_flight {
-                if before.is_some_and(|at| *began >= at) && !self.net.responses.contains_key(id) {
+                let open = !self.net.responses.contains_key(id) && !self.net.apart.contains(id);
+                if open && before.is_some_and(|at| *began >= at) {
                     timers.owed.insert(id.clone());
                 }
             }
@@ -1109,6 +1121,7 @@ pub fn read(
     let net = Net {
         frame: String::new(),
         in_flight: HashMap::new(),
+        apart: HashSet::new(),
         finished: HashSet::new(),
         responses: HashMap::new(),
         json: Vec::new(),
@@ -2928,6 +2941,74 @@ pub mod tests {
             page.waited
         );
         assert_eq!(page.deferred_for, page.waited);
+    }
+
+    /// The request for a worker's script. The engine names no document that made it, and tells of
+    /// nothing further.
+    fn worker_script(id: &str) -> Vec<Value> {
+        let mut asked = asked_from_a_timer(id).0;
+        asked[0]["params"]["loaderId"] = json!("");
+        asked
+    }
+
+    #[test]
+    fn what_a_worker_brings_is_waited_for_like_any_other_late_text() {
+        // The page starts a worker as it loads. A second later the page shows what the worker
+        // found, and no event of the network has told of that.
+        let served = |extra| Served {
+            extra,
+            after: vec![(1000, vec![])],
+            text_late: Some("Found by the worker."),
+            ..Served::default()
+        };
+        let mut opts = options("http://example.org/start");
+        opts.settle = Duration::from_millis(1500);
+        let (script, _) = Script::new(browser(served(worker_script("W1"))));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.settled, page.deferred),
+            ("Found by the worker.", "settle_time", "")
+        );
+
+        // A request of that kind whose end the engine does tell of is over then.
+        let mut asked = worker_script("W1");
+        asked.push(event(
+            "Network.loadingFinished",
+            json!({ "requestId": "W1" }),
+        ));
+        let (script, _) = Script::new(browser(served(asked)));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.settled),
+            ("# Heading\nBody text.", "quiet")
+        );
+    }
+
+    #[test]
+    fn the_script_of_a_worker_is_no_work_of_a_timer() {
+        // A timer starts a worker, and another a moment later. The page has the grace that
+        // follows a timer, and is not held for an end that it is not told of.
+        let (script, _) = Script::new(browser(Served {
+            timers: vec![Timer {
+                at: 700,
+                events: worker_script("W1"),
+            }],
+            after: vec![(850, worker_script("W2"))],
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(8);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "done"));
+        assert!(
+            page.waited >= Duration::from_millis(700) + TIMER_GRACE
+                && page.waited < Duration::from_secs(4),
+            "{:?}",
+            page.waited
+        );
     }
 
     #[test]
