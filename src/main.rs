@@ -289,21 +289,31 @@ fn failure(failed: Failure, proxy: &Proxy, requested: &str) -> Response {
     }
 }
 
-/// The two limits of the wait after the load event, in milliseconds: for a page that does not go
-/// quiet, and for a page that has put work off with a timer. A wait the request names is both:
-/// it is the one limit the caller asked for.
-fn waits(render_wait_ms: i64) -> (u64, u64) {
-    if render_wait_ms > 0 {
+/// The times of a fetch.
+struct Times {
+    /// The longest wait after the load event for a page that does not go quiet.
+    settle: Duration,
+    /// The same for a page that has put work off with a timer.
+    deferred: Duration,
+    /// How long the fetch may take in all.
+    all: Duration,
+}
+
+/// The times for the wait a request names, in milliseconds, or 0 for none. A wait that is named
+/// is the limit of every page: it is the one the caller asked for.
+fn times(render_wait_ms: i64) -> Times {
+    let (settle, deferred) = if render_wait_ms > 0 {
         let named = (render_wait_ms as u64).min(MAX_RENDER_WAIT_MS);
         (named, named)
     } else {
         (DEFAULT_SETTLE_MS, DEFAULT_DEFERRED_MS)
+    };
+    let settle = Duration::from_millis(settle);
+    Times {
+        settle,
+        deferred: Duration::from_millis(deferred),
+        all: BASE_TIME + settle,
     }
-}
-
-/// How long a fetch may take in all, with the time a page has to go quiet.
-fn time_for(settle_ms: u64) -> Duration {
-    BASE_TIME + Duration::from_millis(settle_ms)
 }
 
 fn run(req: &Request) -> Response {
@@ -351,7 +361,7 @@ fn run(req: &Request) -> Response {
     } else {
         DEFAULT_MAX_BYTES
     };
-    let (settle_ms, deferred_ms) = waits(req.render_wait_ms);
+    let times = times(req.render_wait_ms);
     let wait_selector = match req.wait_selector.trim() {
         "" => std::env::var("TIDED_WAIT_SELECTOR")
             .unwrap_or_default()
@@ -383,7 +393,7 @@ fn run(req: &Request) -> Response {
         }
     };
     proxy.approve(parsed.host_str().unwrap_or_default());
-    let deadline = started + time_for(settle_ms);
+    let deadline = started + times.all;
     watchdog(deadline);
     let (browser, transport) =
         match browser::launch(&browser_path, proxy.port, &std::env::temp_dir()) {
@@ -399,8 +409,8 @@ fn run(req: &Request) -> Response {
 
     let opts = session::Options {
         url: parsed.as_str().to_string(),
-        settle: Duration::from_millis(settle_ms),
-        deferred: Duration::from_millis(deferred_ms),
+        settle: times.settle,
+        deferred: times.deferred,
         max_chars: max_bytes,
         want_html: package || req.keep_raw || matches!(shape, "raw" | "json"),
         want_outline: package,
@@ -761,20 +771,24 @@ mod tests {
 
     #[test]
     fn a_wait_the_request_names_is_the_one_limit_of_the_wait() {
+        let limits = |named| {
+            let times = times(named);
+            (times.settle.as_millis(), times.deferred.as_millis())
+        };
         // With none named: 3 s for a page that does not go quiet, 10 s for one that has put
         // work off with a timer.
-        assert_eq!(waits(0), (3_000, 10_000));
-        assert_eq!(waits(8_000), (8_000, 8_000));
-        assert_eq!(waits(600), (600, 600));
-        assert_eq!(waits(600_000), (60_000, 60_000));
+        assert_eq!(limits(0), (3_000, 10_000));
+        assert_eq!(limits(8_000), (8_000, 8_000));
+        assert_eq!(limits(600), (600, 600));
+        assert_eq!(limits(600_000), (60_000, 60_000));
     }
 
     #[test]
     fn a_fetch_ends_before_the_keeper_would_end_it() {
         // The keeper ends a driver after 90 s and the wait the request names. A fetch is over
         // before that whatever was named, and has the wait on top of the time it takes without.
-        assert_eq!(time_for(waits(0).0), Duration::from_secs(78));
-        assert_eq!(time_for(waits(60_000).0), Duration::from_secs(135));
+        assert_eq!(times(0).all, Duration::from_secs(78));
+        assert_eq!(times(60_000).all, Duration::from_secs(135));
     }
 
     #[test]
