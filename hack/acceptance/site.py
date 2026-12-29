@@ -216,36 +216,47 @@ const count = window.tidedTimers;
 const lines = [];
 const say = (what, got) => lines.push(what + ': ' + got);
 const nothing = () => {};
+say('the count is listed among the globals of the page', Object.keys(window).includes('tidedTimers'));
+const frame = document.createElement('iframe'); document.body.append(frame);
+say('a frame in the page has one', 'tidedTimers' in frame.contentWindow);
 let id = setTimeout(nothing, 499); say('a timer of less than 500 ms', count.pending); clearTimeout(id);
 id = setTimeout(nothing, 500); say('a timer of 500 ms', count.pending + ', and its id is a ' + typeof id);
 clearTimeout(id); say('once it is cleared', count.pending);
 id = setTimeout(nothing, 5000); say('a timer of 5 s', count.pending); clearTimeout(id);
 id = setTimeout(nothing, 5001); say('a timer of more than 5 s', count.pending); clearTimeout(id);
 id = setTimeout(nothing, '700'); say('a delay written as text', count.pending); clearTimeout(id);
+let read = 0; id = setTimeout(nothing, { valueOf() { read += 1; return 700; } }); say('how often a delay given as an object is read', read); clearTimeout(id);
 id = setInterval(nothing, 700); say('a repeating timer', count.pending); clearInterval(id);
 id = setTimeout(nothing, 700); clearInterval(id); say('a timer cleared as a repeating one', count.pending);
 id = setTimeout(() => { window.neverRan = true; }, 700); clearTimeout(id + '.5'); say('a timer cleared by its id as text with a fraction', count.pending);
 id = setTimeout('window.neverRan = true', 700); say('a timer given as text', count.pending); clearTimeout(id);
 setTimeout("window.fromText = 'ran'", 10);
-setTimeout(function (a, b) { say('a counted timer runs with its arguments and the window', a + ' ' + b + ' ' + (this === window)); }, 500, 'x', 'y');
+setTimeout(function (a, b) { 'use strict'; say('a counted timer runs with its arguments and the window', a + ' ' + b + ' ' + (this === window)); }, 500, 'x', 'y');
+setTimeout(() => { throw new Error('thrown by a counted timer'); }, 500);
 setTimeout(() => {
-  say('timers that have run', count.fired);
+  say('timers that have run, one of which threw', count.fired);
+  id = setTimeout(nothing, 499); say('a timer of less than 500 ms set by a counted one', count.pending); clearTimeout(id);
   id = setTimeout(nothing, 4500); say('a timer set by a counted one, 5 s down the chain', count.pending); clearTimeout(id);
   id = setTimeout(nothing, 4501); say('one more than 5 s down the chain', count.pending); clearTimeout(id);
   setTimeout(() => {
     setTimeout(() => {
       say('a timer given as text still runs', window.fromText + ', and a cleared one does not: ' + (window.neverRan !== true));
-      // Outside the callback of any timer again, and after the page has gone quiet.
-      Promise.resolve().then(() => {
-        id = setTimeout(nothing, 700); say('a timer set once the page has gone quiet', count.pending); clearTimeout(id);
-        for (let i = 0; i < lines.length; i++) { const p = document.createElement('p'); p.textContent = lines[i]; document.body.appendChild(p); }
-        const p = document.createElement('p'); p.id = 'done'; p.textContent = 'done'; document.body.appendChild(p);
-      });
+      say('a timer set once the page has gone quiet', late);
+      for (let i = 0; i < lines.length; i++) { const p = document.createElement('p'); p.textContent = lines[i]; document.body.appendChild(p); }
+      const p = document.createElement('p'); p.id = 'done'; p.textContent = 'done'; document.body.appendChild(p);
     }, 500);
     say('a timer set by that one', count.pending);
   }, 500);
   say('the first timer set by a counted one', count.pending);
 }, 500);
+// Outside the callback of a counted timer again, when the first three have run and the page has
+// gone quiet.
+let late;
+const tick = setInterval(() => {
+  if (count.open || count.fired < 3) return;
+  clearInterval(tick);
+  const before = count.pending; id = setTimeout(nothing, 700); late = count.pending - before; clearTimeout(id);
+}, 50);
 </script></body></html>
 """
 

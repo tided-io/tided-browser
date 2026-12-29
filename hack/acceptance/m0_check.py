@@ -474,18 +474,22 @@ def _():
     assert a.trace["waited_ms"] < 1500, a.trace["waited_ms"]
 
 
-TIMERS_TEXT = """a timer of less than 500 ms: 0
+TIMERS_TEXT = """the count is listed among the globals of the page: true
+a frame in the page has one: false
+a timer of less than 500 ms: 0
 a timer of 500 ms: 1, and its id is a number
 once it is cleared: 0
 a timer of 5 s: 1
 a timer of more than 5 s: 0
 a delay written as text: 1
+how often a delay given as an object is read: 1
 a repeating timer: 0
 a timer cleared as a repeating one: 0
 a timer cleared by its id as text with a fraction: 0
 a timer given as text: 0
 a counted timer runs with its arguments and the window: x y true
-timers that have run: 1
+timers that have run, one of which threw: 2
+a timer of less than 500 ms set by a counted one: 0
 a timer set by a counted one, 5 s down the chain: 1
 one more than 5 s down the chain: 0
 the first timer set by a counted one: 1
