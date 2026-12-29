@@ -132,6 +132,17 @@ self.addEventListener('message', e => {
 });
 """
 
+# The worker that answers for /ownworker.html, 6 s after it was asked.
+OWN_WORKER_JS = """self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+const page = '<!DOCTYPE html><title>Worker</title><p>Tide report.</p>';
+self.addEventListener('fetch', e => {
+  if (e.request.mode !== 'navigate') return;
+  const answer = () => new Response(page, {headers: {'Content-Type': 'text/html'}});
+  e.respondWith(new Promise(ready => setTimeout(() => ready(answer()), 6000)));
+});
+"""
+
 CROSS = """<!DOCTYPE html>
 <html><head><title>Cross</title></head>
 <body><p>Own text.</p><script src="http://localhost:%(site)d/cross.js"></script></body></html>
@@ -426,6 +437,9 @@ PAGES = {
     "/ticker.html": ("text/html", "<!DOCTYPE html><title>Ticker</title><p>Ticker page.</p><p id='t'>0</p><script>let t = 0; setInterval(() => { document.getElementById('t').textContent = String(++t); }, 200);</script>"),
     "/cross.js": ("text/javascript", "document.write('<p>Cross-host script ran.</p>');"),
     "/sw.js": ("text/javascript", SW_JS),
+    # Loads itself again as its own service worker takes over, which then answers for it.
+    "/ownworker.html": ("text/html", "<!DOCTYPE html><title>Worker</title><p>Please wait.</p><script>navigator.serviceWorker.addEventListener('controllerchange', () => location.reload()); navigator.serviceWorker.register('/ownworker.js');</script>"),
+    "/ownworker.js": ("text/javascript", OWN_WORKER_JS),
     "/dialog.html": ("text/html", "<!DOCTYPE html><title>Dialog</title><p>Before the dialog.</p><script>alert('stop'); confirm('sure?'); document.write('<p>After the dialog.</p>');</script>"),
     "/poll.html": ("text/html", "<!DOCTYPE html><title>Poll</title><p>Polling page.</p><script>setInterval(() => fetch('/api/items.json?' + Date.now()), 100);</script>"),
     "/jsmove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/static.html');</script>"),

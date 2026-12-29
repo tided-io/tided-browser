@@ -334,6 +334,11 @@ def _():
     fetched(a)
     eq(a.text(), "Tide report.\nLoad 1.\n", "faster than it is answered")
     assert n <= 6, n
+    # Once, with an answer from its own service worker that takes longer than a page has to go
+    # quiet. The browser tells of such a request and does not hold it, and the site is not asked.
+    a, n = loads("/ownworker.html", {})
+    fetched(a)
+    eq((n, a.text()), (1, "Tide report.\n"), "answered by its own worker")
     # As often as it can: the wait still ends, and the trace counts what was let through.
     a, n = loads("/reloadoften.html", {})
     fetched(a)
