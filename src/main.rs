@@ -225,6 +225,11 @@ fn failure(failed: Failure, proxy: &Proxy, requested: &str) -> Response {
             final_url: url,
             ..Response::default()
         },
+        Failure::Astray { url } => Response::failed(
+            PERMANENT,
+            "redirect_refused",
+            format!("{requested}: the page kept sending its frame on, at last to {url}: redirect limit reached"),
+        ),
         Failure::NotText { mime, url } => Response {
             final_url: url.clone(),
             ..Response::failed(
@@ -667,6 +672,25 @@ mod tests {
         assert_eq!(
             (sent_on.outcome.as_str(), sent_on.reason.as_str()),
             (PERMANENT, "redirect_refused")
+        );
+        let astray = failure(
+            Failure::Astray {
+                url: "https://example.org/6".into(),
+            },
+            &proxy,
+            "https://example.org/a",
+        );
+        assert_eq!(
+            (
+                astray.outcome.as_str(),
+                astray.reason.as_str(),
+                astray.error.as_str()
+            ),
+            (
+                PERMANENT,
+                "redirect_refused",
+                "https://example.org/a: the page kept sending its frame on, at last to https://example.org/6: redirect limit reached"
+            )
         );
         let tls = failure(
             Failure::Navigation {
