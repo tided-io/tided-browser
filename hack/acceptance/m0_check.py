@@ -317,6 +317,12 @@ def _():
         a, n = loads("/reloadlate.html", {"query": "?%d" % ms})
         fetched(a)
         assert a.text().startswith("Tide report.\nLoad ") and n <= 2, (ms, n, a.text())
+    # Every millisecond until it is left. The last of those requests can be held when the second
+    # document is there, and that one is read all the same.
+    for _ in range(3):
+        a, n = loads("/reloadeager.html", {})
+        fetched(a)
+        eq((n, a.text()), (2, "Tide report.\nLoad 2.\n"), "every millisecond")
     # As often as it can: the wait still ends, and the trace counts what was let through.
     a, n = loads("/reloadoften.html", {})
     fetched(a)

@@ -412,6 +412,8 @@ PAGES = {
     # form it posted brought no document.
     "/reloadparsed.html": ("text/html", RELOAD % "addEventListener('DOMContentLoaded', again);"),
     "/reloadform.html": ("text/html", RELOAD % "document.write('<form method=post action=/none></form>'); addEventListener('load', () => document.forms[0].submit()); setTimeout(again, 1500);"),
+    # Changes its cookies and asks for itself every millisecond from then on, until it is left.
+    "/reloadeager.html": ("text/html", RELOAD % "if (load === 1) setTimeout(() => { document.cookie = 'load=1'; setInterval(again, 1); }, 1500);"),
     "/reloadoften.html": ("text/html", RELOAD % "setTimeout(() => {}, 2000); setTimeout(() => setInterval(() => { again(); const t = performance.now(); while (performance.now() - t < 60); }, 50), 900);"),
     # Sends its frame to a new address each time, and two pages that send it to each other.
     "/onward.html": ("text/html", "<!DOCTYPE html><title>Onward</title><p>Please wait.</p><script>location.replace('/onward.html?' + (Number(location.search.slice(1)) + 1));</script>"),
