@@ -535,19 +535,55 @@ this repository follows it and its keeper gate (§9) shows the two still agree.
 ## 9. Verification
 
 Machine: Apple M4 Max, macOS 26.7.3, Google Chrome 159.0.8154.113, rustc 1.101.0, Python
-3.11.12. Date: 2026-12-26.
+3.11.12. Date: 2026-12-26; the checks of the wait, of the selector and of a page's moves,
+2026-12-28.
 
 | Command | Establishes | Result |
 |---|---|---|
-| `cargo test --locked` | The guard's ranges, the proxy's refusals, the session against a scripted engine, shaping and limits, typed failures, the user agent flag | 42 passed |
-| `sh hack/acceptance/m0.sh` | 32 cases with a real browser on a loopback site: reading, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
-| `TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` | A keeper built from `tided-io/tided` `main` finds the driver, types its refusals, stores and re-reads kept modules, and stores an unchanged page once | `m0_keeper: PASS` |
+| `cargo test --locked` | The guard's ranges, the proxy's refusals, the session and its wait against a scripted engine, shaping and limits, typed failures, the user agent flag | 65 passed |
+| `sh hack/acceptance/m0.sh` | 40 cases with a real browser on a loopback site: reading, a body that a timer brings, one that does not come, the bounds of the timer count, a page that goes on loading itself again, one that keeps sending its frame on, a selector that never appears, refusals, the host rule with its control, limits, a frame sent to an address that does not load, clean-up after a signal, a kill and a group kill | `m0: PASS` |
+| `TIDED_BIN=<keeper> sh hack/acceptance/m0_keeper.sh` | A keeper (`v0.1.0-rc.2`) finds the driver, reads a body that a timer brings, types its refusals, reports a selector that never appears as a failure, stores and re-reads kept modules, and stores an unchanged page once | `m0_keeper: PASS` |
 | `sh hack/ci.sh` | All of the above with format, lints and the scrub | `GREEN` |
+
+What the wait of §5.5 brings and costs (verified 2026-12-28). Each run is the release build
+started as the keeper starts it,
+`echo '{"source":"http://127.0.0.1:<port>/<page>"}' | TIDED_ALLOW_LOOPBACK=1 target/release/tided-driver-browser`,
+against `python3 hack/acceptance/site.py <state file>`. "Before" is the build of the commit
+before the change (`edcae09`). The time is from the start of the driver to its answer, at the
+median of 5 runs for each build, taken in turn.
+
+| Page of the gate's site | Before | After | What was read |
+|---|---|---|---|
+| `/static.html`, no script | 0.99 s | 1.01 s | The same. |
+| `/app.html`, built by script | 0.98 s | 0.99 s | The same. |
+| `/ticker.html`, a repeating timer | 0.98 s | 0.99 s | The same. |
+| `/late.html`, a timer adds text after 1.5 s | 1.01 s | 2.52 s | The late text, which was left out before. |
+| `/timer.html`, a timer asks for the body 3.7 s in | 0.99 s | 4.71 s | The body, which was left out before. |
+| `/timerslow.html`, a timer asks for the body 1 s in and the answer takes 2.6 s | 1.00 s | 4.58 s | The body, which was left out before. |
+| `/poll.html`, a request every 100 ms | 3.47 s | 3.48 s | The same. |
+| `/chain.html`, the same with a line of timers 600 ms apart | 3.51 s | 4.19 s | The same, one step of the line on. |
+
+Three pages whose timers bring nothing a reader wants, or little (loopback pages outside the
+gate, 3 runs for each build, the same command):
+
+| Page | Before | After | What was read |
+|---|---|---|---|
+| A clock: `function tick() { show(); setTimeout(tick, 1000); } tick();` | 0.97 s | 3.03 s | The same, two ticks on. |
+| A notice added by `setTimeout` after 1.5 s | 1.00 s | 2.51 s | The notice, which was left out before. |
+| A visit reported 2 s in by a `fetch` whose body is not read | 1.00 s | 4.57 s | The same. The wait ended as `settle_time` (F12). |
+
+The counts of F14 and F15 come from the same command and the same day. The site counts its
+requests at `/__hits`. `/reload.html`, `/onward.html` and `/reloadslow.html` were read once with
+the build "before" and three times with "after", and `/reloadslow.html` once more with the build
+of the commit before the bound on moves. `/reloadlate.html?N` was read twice with each build for
+every N from 530 to 590 in steps of 10; N is the time in milliseconds between the load event and
+the page's first try to load itself again.
 
 Not run: Linux and Windows; Chromium, Edge and Brave; a case that reaches the deadline; a
 real-browser case for a name that resolves to a private address (unit tests cover it at the
 proxy); memory use of a fetch; an incomplete certificate chain; a frame sent to another
-program's scheme.
+program's scheme; the wait of §5.5 on pages of the web (every measurement of it is on a loopback
+page).
 
 ## 10. Prerequisites and decisions
 
