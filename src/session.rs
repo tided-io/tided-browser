@@ -376,9 +376,12 @@ impl Run<'_> {
                         Verdict::Stay(Some(format!("{url}: not followed while the page was read")))
                     }
                     Verdict::Go(_) if moves && self.net.moved_enough(&url) => {
-                        // A page that only loads itself again is read as it stands. One that
-                        // wants to go elsewhere is not at its end.
-                        if self.net.shows(&url) {
+                        // A page that has loaded and only loads itself again is read as it
+                        // stands. One that wants to go elsewhere is not at its end. Neither is
+                        // one that asks before it has loaded: the engine leaves off reading a
+                        // document at the script that sends the frame on, so what is there is a
+                        // part of the page, and no load event follows.
+                        if self.net.loaded.is_some() && self.net.shows(&url) {
                             Verdict::Stay(Some(format!("{url}: not loaded again")))
                         } else {
                             self.net.astray = Some(url.clone());
@@ -1563,6 +1566,8 @@ pub mod tests {
         /// How many milliseconds after it loaded it does so: from a timer the driver counts, or
         /// as it loads when this is 0.
         after: fn(usize) -> u64,
+        /// Whether it does so before it has loaded. The engine then sends no load event for it.
+        early: bool,
         /// Whether the n-th document has the element a selector asks for.
         has_element: fn(usize) -> bool,
         /// Whether the n-th document has a reason to be loaded again.
@@ -1575,6 +1580,7 @@ pub mod tests {
             Moving {
                 next: |_| None,
                 after: |_| 0,
+                early: false,
                 has_element: |_| true,
                 has_reason: |_| false,
             }
@@ -1649,14 +1655,14 @@ pub mod tests {
                     out.extend(navigation.take().map(|id: u64| {
                         json!({ "id": id, "result": { "frameId": "frame", "loaderId": "L1" } })
                     }));
-                    out.extend([
-                        event(
-                            "Network.loadingFinished",
-                            json!({ "requestId": format!("L{n}") }),
-                        ),
-                        event("Page.domContentEventFired", json!({})),
-                        event("Page.loadEventFired", json!({})),
-                    ]);
+                    out.push(event(
+                        "Network.loadingFinished",
+                        json!({ "requestId": format!("L{n}") }),
+                    ));
+                    if goes_to.is_none() || !page.early {
+                        out.push(event("Page.domContentEventFired", json!({})));
+                        out.push(event("Page.loadEventFired", json!({})));
+                    }
                     out
                 }
                 ("Fetch.failRequest", Some(n)) => vec![
@@ -2821,6 +2827,36 @@ pub mod tests {
             sent_with(&sent, "Fetch.failRequest")[0]["params"]["errorReason"],
             "Aborted"
         );
+    }
+
+    #[test]
+    fn a_page_that_goes_on_loading_itself_again_before_it_has_loaded_is_a_failure() {
+        let (script, sent) = Script::new(moving(Moving {
+            next: |_| Some("http://example.org/start".into()),
+            early: true,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let started = Instant::now();
+        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+            Err(Failure::Astray { url }) => assert_eq!(url, "http://example.org/start"),
+            other => panic!("a part of a page was read as the page: {other:?}"),
+        }
+        // It is said at once, and not when a load event that does not come is given up.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let sent = sent.lock().unwrap();
+        assert_eq!(documents(&sent), (MAX_LOADS, 1));
+        assert!(readings(&sent).is_empty());
+
+        // The second load may be the one that gets through.
+        let (script, _) = Script::new(moving(Moving {
+            next: |n| (n < 2).then(|| "http://example.org/start".into()),
+            early: true,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
     }
 
     #[test]
