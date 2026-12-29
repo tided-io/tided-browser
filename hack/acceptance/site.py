@@ -151,7 +151,15 @@ CROSS = """<!DOCTYPE html>
 SHADOW = """<!DOCTYPE html>
 <html><head><title>Shadow</title></head>
 <body><tide-card><span>Slotted text</span></tide-card>
+<tide-code>let berth = 4;
+  let tide = 6.1;</tide-code>
+<pre>let <tide-name></tide-name> = 6.1;</pre>
 <script>
+for (const [name, html] of [['tide-code', '<pre><code><slot></slot></code></pre>'], ['tide-name', '<b>tide</b>']]) {
+  customElements.define(name, class extends HTMLElement {
+    constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = html; }
+  });
+}
 customElements.define('tide-card', class extends HTMLElement {
   constructor() {
     super();

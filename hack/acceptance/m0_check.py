@@ -600,7 +600,7 @@ def _():
 def _():
     a = run({"source": "/shadow.html"})
     fetched(a)
-    eq(a.text(), "## Shadow heading\nSlotted text\n", "text")
+    eq(a.text(), "## Shadow heading\nSlotted text\n```\nlet berth = 4;\n  let tide = 6.1;\n```\n```\nlet tide = 6.1;\n```\n", "text")
 
 
 @case("what is hidden or left out is left out inside a table cell and preformatted text too")
