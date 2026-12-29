@@ -855,13 +855,15 @@ impl Run<'_> {
     /// timers only. It would have been read by now, so it is read as it stands unless it has a
     /// reason to be loaded again: the element that is waited for is not in it, it shows nothing,
     /// or it has changed its cookies, by which a page tells the server that it may go on. A page
-    /// that does not answer the question has given no reason.
+    /// that does not answer the question has given no reason. Nor is there one once the page has
+    /// gone elsewhere, or is on its way there: a load would call it back.
     fn load_again(&mut self, url: &str, found: bool) -> Result<(), String> {
+        let document = self.net.committed.clone();
         let reason = !found
             || self
                 .ask(RELOAD_REASON, None, LOOK_TIMEOUT)
                 .is_some_and(|answer| answer["result"]["value"].as_bool() == Some(true));
-        if reason {
+        if reason && self.net.moving.is_none() && self.net.committed == document {
             let session = self.session.clone();
             self.net.reloading = true;
             self.net.moving = Some(Move {
@@ -1787,6 +1789,25 @@ pub mod tests {
                 "Fetch.requestPaused",
                 json!({ "requestId": format!("f-{n}"), "frameId": "frame", "request": { "url": url }, "resourceType": "Document" }),
             ),
+        ]
+    }
+
+    /// What the browser tells as it shows the document that the n-th request brought.
+    fn document_shown(n: usize, url: &str) -> Vec<Value> {
+        let id = format!("L{n}");
+        vec![
+            event(
+                "Network.responseReceived",
+                json!({ "requestId": id, "frameId": "frame", "type": "Document",
+                        "response": { "url": url, "status": 200, "mimeType": "text/html", "headers": {} } }),
+            ),
+            event(
+                "Page.frameNavigated",
+                json!({ "frame": { "id": "frame", "loaderId": id, "url": url } }),
+            ),
+            event("Network.loadingFinished", json!({ "requestId": id })),
+            event("Page.domContentEventFired", json!({})),
+            event("Page.loadEventFired", json!({})),
         ]
     }
 
@@ -4273,6 +4294,97 @@ pub mod tests {
             Err(Failure::Astray { .. })
         ));
         assert_eq!(documents(&sent.lock().unwrap()), (1 + MAX_MOVES, 1));
+    }
+
+    /// A browser that serves a page, does something of its own at the first look `at` that many
+    /// milliseconds after the page was asked for, and shows the document "Document 9." for the
+    /// request "f-9" 700 ms after it was let through. The page may be asked nothing in between.
+    fn goes_on_to_the_ninth(
+        served: Served,
+        at: u64,
+        asks: Vec<Value>,
+        mut also: impl FnMut(&Value) -> Option<Vec<Value>>,
+    ) -> impl FnMut(&Value) -> Vec<Value> {
+        let mut inner = browser(served);
+        let mut asks = Some(asks);
+        let mut began: Option<Instant> = None;
+        let mut arrives: Option<Instant> = None;
+        move |command: &Value| {
+            assert!(
+                command["method"] != "Runtime.evaluate"
+                    || arrives.is_none_or(|at| at <= Instant::now()),
+                "a page was asked something on its way to another document"
+            );
+            if command["method"] == "Page.navigate" {
+                began = Some(Instant::now());
+            }
+            if let Some(out) = also(command) {
+                return out;
+            }
+            if command["params"]["requestId"] == "f-9" {
+                arrives = Some(Instant::now() + Duration::from_millis(700));
+                let mut out = document_shown(9, "http://example.org/next");
+                for message in &mut out {
+                    message["after"] = json!(700);
+                }
+                out.push(json!({ "id": command["id"], "result": {} }));
+                return out;
+            }
+            if arrives.is_some() && is_reading(command) {
+                let value = json!({ "title": "", "text": "Document 9.", "truncated": false,
+                                    "links": [], "html_bytes": 11 });
+                return vec![json!({ "id": command["id"],
+                                    "result": { "result": { "type": "string", "value": value.to_string() } } })];
+            }
+            let mut out = inner(command);
+            if is_look(command) && began.is_some_and(|b| b.elapsed() >= Duration::from_millis(at)) {
+                // What the page did before the look comes before the answer to it.
+                out.splice(0..0, asks.take().unwrap_or_default());
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn a_page_that_goes_elsewhere_as_it_is_asked_for_its_reason_is_not_called_back() {
+        // The page asks for itself, and is asked why. It goes elsewhere before it says so: the
+        // engine keeps the question, and the next document answers it.
+        let [asked, held] = document_request(2, "http://example.org/start");
+        let mut question = None;
+        let (script, sent) = Script::new(goes_on_to_the_ninth(
+            Served {
+                timers: vec![Timer {
+                    at: 60_000,
+                    events: vec![],
+                }],
+                ..Served::default()
+            },
+            800,
+            vec![asked, held],
+            move |command| {
+                if is_question(command) {
+                    question = Some(command["id"].clone());
+                    return Some(document_request(8, "http://example.org/next").to_vec());
+                }
+                if command["params"]["requestId"] == "f-8" {
+                    let mut out = document_shown(8, "http://example.org/next");
+                    // The document is there, and has not loaded yet.
+                    out.insert(
+                        2,
+                        json!({ "id": question.take(), "result": { "result": { "value": true } } }),
+                    );
+                    out.push(json!({ "id": command["id"], "result": {} }));
+                    return Some(out);
+                }
+                None
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.final_url, "http://example.org/next");
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (2, 1));
+        assert!(sent_with(&commands, "Page.reload").is_empty());
     }
 
     #[test]
