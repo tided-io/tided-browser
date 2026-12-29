@@ -206,6 +206,8 @@ struct Net {
     reading: bool,
     nav_started: Instant,
     last: Option<Instant>,
+    /// When the document's first load event came, and when the one did that the wait counts from.
+    first_loaded: Option<Instant>,
     loaded: Option<Instant>,
     dom_ready: bool,
     gone: Option<String>,
@@ -304,6 +306,9 @@ struct Run<'a> {
     net: Net,
     timers: Timers,
     deadline: Instant,
+    /// How long after its first load event a page may write itself anew and be waited for from
+    /// the start: the time a page has to go quiet.
+    rewrite: Duration,
 }
 
 /// What the driver does with one request of the page.
@@ -553,6 +558,7 @@ impl Run<'_> {
                         // most: a page that moves on from a timer would be waited for again on
                         // every document it moves to.
                         if self.net.committed.is_some() {
+                            self.net.first_loaded = None;
                             self.net.loaded = None;
                             self.net.dom_ready = false;
                             self.net.nav_started = now;
@@ -579,10 +585,15 @@ impl Run<'_> {
                 let url = text(&params["url"]);
                 self.net.address = url.split('#').next().unwrap_or("").to_string();
             }
-            // A page that writes itself anew, as with `document.open`, fires the event again. It
-            // is still one document, and has the time of one.
+            // A page that writes itself anew, as with `document.open`, fires the event again, and
+            // what it wrote starts its work then: the wait starts again. It is still one document.
+            // Past the time a page has to go quiet no further event does this, so a page that goes
+            // on writing itself anew has that time twice at most.
             "Page.loadEventFired" => {
-                self.net.loaded.get_or_insert(now);
+                let first = *self.net.first_loaded.get_or_insert(now);
+                if self.net.loaded.is_none() || now.duration_since(first) < self.rewrite {
+                    self.net.loaded = Some(now);
+                }
             }
             "Page.domContentEventFired" => self.net.dom_ready = true,
             "Page.javascriptDialogOpening" => {
@@ -1090,6 +1101,7 @@ pub fn read(
         reading: false,
         nav_started: Instant::now(),
         last: None,
+        first_loaded: None,
         loaded: None,
         dom_ready: false,
         gone: None,
@@ -1105,6 +1117,7 @@ pub fn read(
         net,
         timers: Timers::default(),
         deadline,
+        rewrite: opts.settle,
     };
     let read = collect(&mut run, opts, page);
     page.requests = run.net.requests;
@@ -2492,25 +2505,98 @@ pub mod tests {
     }
 
     #[test]
-    fn a_page_that_loads_itself_anew_in_place_has_the_time_of_one_document() {
-        // The page writes itself anew every 300 ms, and each time the engine reports a load
-        // event and some requests.
+    fn a_page_that_goes_on_writing_itself_anew_has_the_time_of_a_page_twice() {
+        // The page writes itself anew every 250 ms, and each time the engine reports a load
+        // event and some requests. The third load comes within the 600 ms this run has for a page
+        // to go quiet, and the fourth does not.
         let again = |n: u64| {
             let mut events = json_request(&format!("X{n}"), "http://example.org/api");
             events.push(event("Page.loadEventFired", json!({})));
-            (n * 300, events)
+            (n * 250, events)
         };
         let (script, _) = Script::new(browser(Served {
             after: (1..20).map(again).collect(),
             ..Served::default()
         }));
         let mut cdp = Cdp::new(Box::new(script));
+        let started = Instant::now();
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
         assert_eq!(page.settled, "settle_time");
         assert!(
-            page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(1200),
+            page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(800),
             "{:?}",
             page.waited
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(1050)
+                && started.elapsed() < Duration::from_millis(1400),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_page_that_writes_the_page_proper_over_itself_is_waited_for_from_then_on() {
+        // A shell fetches the page proper for 450 ms and writes it over itself. That one asks for
+        // its body as it starts, and has it when the time that began with the shell is over.
+        let (script, _) = Script::new(browser(Served {
+            after: vec![
+                (
+                    450,
+                    vec![
+                        event("Page.loadEventFired", json!({})),
+                        event(
+                            "Network.requestWillBeSent",
+                            json!({ "requestId": "X1", "request": { "url": "http://example.org/body" }, "type": "Fetch" }),
+                        ),
+                    ],
+                ),
+                (
+                    800,
+                    vec![
+                        event(
+                            "Network.responseReceived",
+                            json!({ "requestId": "X1", "type": "Fetch", "response": { "url": "http://example.org/body", "status": 200, "mimeType": "text/plain" } }),
+                        ),
+                        event("Network.loadingFinished", json!({ "requestId": "X1" })),
+                    ],
+                ),
+            ],
+            text_late: Some("The page proper, with its body."),
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "The page proper, with its body.");
+
+        // The next document of the frame has its own first load event.
+        let mut inner = moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/next".into()),
+            takes: |n| if n == 2 { 700 } else { 0 },
+            ..Moving::default()
+        });
+        let mut arrived: Option<Instant> = None;
+        let mut again = false;
+        let (script, _) = Script::new(move |command: &Value| {
+            let mut out = inner(command);
+            if command["params"]["requestId"] == "f-2" {
+                arrived = Some(Instant::now() + Duration::from_millis(700));
+            }
+            let due = arrived.is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
+            if is_look(command) && due && !again {
+                again = true;
+                out.insert(0, event("Page.loadEventFired", json!({})));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let started = Instant::now();
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
+        assert!(
+            started.elapsed() >= Duration::from_millis(700 + 300 + 500),
+            "{:?}",
+            started.elapsed()
         );
     }
 
