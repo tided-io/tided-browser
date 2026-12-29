@@ -86,7 +86,9 @@ echo "PASS  a one-shot fetch through the keeper reads a body that a timer brings
 
 # The keeper reads a page twice under -auto and compares the words of both readings. On pages with
 # notes and sidebars the plain fetch and this driver give the same ones. A keeper that is older
-# than that rule leaves every <aside> out of a plain fetch, and has nothing to compare.
+# than that rule leaves every <aside> out of a plain fetch, and has nothing to compare: the last
+# line says so then.
+SKIPPED=""
 "$T" fetch "$SITE/asides/main.html" >"$WORK/plain.txt" 2>"$WORK/plain.err" || fail "a plain fetch of a page with a note: $(cat "$WORK/plain.err")"
 if grep -q "Caution" "$WORK/plain.txt"; then
   for name in main role article none form share; do
@@ -100,7 +102,8 @@ sys.exit(0 if plain and plain == driver else "plain: %r\ndriver: %r" % (plain, d
   done
   echo "PASS  the keeper and the driver read the same notes and leave out the same sidebars"
 else
-  echo "NOT RUN  the same notes and sidebars in both readings: this keeper leaves every <aside> out"
+  SKIPPED=", with the notes and sidebars of both readings not compared: this keeper leaves every <aside> out"
+  echo "NOT RUN  the same notes and sidebars in both readings"
 fi
 
 # 2. What the site or the driver refuses comes out of the keeper typed, with the next step.
@@ -202,4 +205,4 @@ sleep 1
 [ "$(browsers)" = "0" ] || fail "browser processes left: $(browsers)"
 [ -z "$(ls -A "$WORK/tmp")" ] || fail "files left in the scratch directory: $(ls -A "$WORK/tmp")"
 echo "PASS  no browser and no scratch file is left"
-echo "m0_keeper: PASS"
+echo "m0_keeper: PASS$SKIPPED"
