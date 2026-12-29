@@ -228,6 +228,7 @@ const lines = [];
 const say = (what, got) => lines.push(what + ': ' + got);
 const nothing = () => {};
 say('the count is listed among the globals of the page', Object.keys(window).includes('tidedTimers'));
+say('it names the document by when it began', count.started === String(performance.timeOrigin));
 const frame = document.createElement('iframe'); document.body.append(frame);
 say('a frame in the page has one', 'tidedTimers' in frame.contentWindow);
 let id = setTimeout(nothing, 499); say('a timer of less than 500 ms', count.pending); clearTimeout(id);
@@ -242,7 +243,12 @@ id = setTimeout(nothing, 700); clearInterval(id); say('a timer cleared as a repe
 id = setTimeout(() => { window.neverRan = true; }, 700); clearTimeout(id + '.5'); say('a timer cleared by its id as text with a fraction', count.pending);
 id = setTimeout('window.neverRan = true', 700); say('a timer given as text', count.pending); clearTimeout(id);
 setTimeout("window.fromText = 'ran'", 10);
-setTimeout(function (a, b) { 'use strict'; say('a counted timer runs with its arguments and the window', a + ' ' + b + ' ' + (this === window)); }, 500, 'x', 'y');
+setTimeout(function (a, b) {
+  'use strict'; say('a counted timer runs with its arguments and the window', a + ' ' + b + ' ' + (this === window));
+  Promise.resolve().then(() => {
+    const before = count.pending; id = setTimeout(nothing, 5000); say('a timer of 5 s set once it has run', count.pending - before); clearTimeout(id);
+  });
+}, 500, 'x', 'y');
 setTimeout(() => { throw new Error('thrown by a counted timer'); }, 500);
 setTimeout(() => {
   say('timers that have run, one of which threw', count.fired);

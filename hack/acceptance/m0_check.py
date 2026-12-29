@@ -560,6 +560,7 @@ def _():
 
 
 TIMERS_TEXT = """the count is listed among the globals of the page: true
+it names the document by when it began: true
 a frame in the page has one: false
 a timer of less than 500 ms: 0
 a timer of 500 ms: 1, and its id is a number
@@ -573,6 +574,7 @@ a timer cleared as a repeating one: 0
 a timer cleared by its id as text with a fraction: 0
 a timer given as text: 0
 a counted timer runs with its arguments and the window: x y true
+a timer of 5 s set once it has run: 1
 timers that have run, one of which threw: 2
 a timer of less than 500 ms set by a counted one: 0
 a timer set by a counted one, 5 s down the chain: 1
