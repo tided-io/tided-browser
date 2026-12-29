@@ -16,10 +16,10 @@
   const nameOf = ask(Element, 'localName');
   const shadowOf = ask(Element, 'shadowRoot');
   const attribute = (el, name) => Element.prototype.getAttribute.call(el, name);
-  // What the keeper's own page shape leaves out (head, nav, footer, aside, scripts, styles), and
-  // what has no text of its own.
+  // What the keeper's own page shape leaves out (head, nav, footer, scripts, styles), and what has
+  // no text of its own.
   const SKIP = new Set(['script', 'style', 'noscript', 'template', 'svg', 'canvas', 'iframe', 'object', 'embed', 'head',
-    'nav', 'footer', 'aside', 'meta', 'link', 'title', 'audio', 'video', 'picture', 'source', 'track', 'map', 'area',
+    'nav', 'footer', 'meta', 'link', 'title', 'audio', 'video', 'picture', 'source', 'track', 'map', 'area',
     'select', 'datalist', 'textarea', 'img', 'input']);
   const BLOCK = new Set(['address', 'article', 'aside', 'blockquote', 'body', 'caption', 'dd', 'details', 'dialog', 'div', 'dl', 'dt',
     'fieldset', 'figcaption', 'figure', 'footer', 'form', 'header', 'hgroup', 'main', 'nav', 'ol', 'p', 'section', 'summary', 'table',
@@ -77,7 +77,72 @@
     const style = getComputedStyle(el);
     return style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse';
   };
-  const kids = (node) => childrenOf(shadowOf(node) || node);
+  // What an element shows: an open shadow tree in place of its own children, and in a slot of that
+  // tree the children it was given.
+  const kids = (node) => {
+    if (shadowOf(node)) return childrenOf(shadowOf(node));
+    const given = node instanceof HTMLSlotElement ? node.assignedNodes({ flatten: true }) : [];
+    return given.length ? given : childrenOf(node);
+  };
+
+  // An <aside> is a sidebar or a piece of the text (a note, a footnote), and its place decides, by
+  // the rule of the keeper's own page shape. In the main part of the page it is read, beside it it
+  // is left out. The main part is <main> (or role=main), else an <article> that is not itself in
+  // an <aside>. On a page that marks none, an <aside> is read unless more than three quarters of
+  // its letters and digits stand in links, or the rest of the page is a script's empty shell.
+  const isMain = (el) => nameOf(el) === 'main' || (attribute(el, 'role') || '').trim().toLowerCase() === 'main';
+  const isArticle = (el) => nameOf(el) === 'article';
+  const isAside = (el) => nameOf(el) === 'aside';
+  const parentOf = ask(Node, 'parentNode');
+  const slotOf = ask(Element, 'assignedSlot');
+  const above = (node) => (kindOf(node) === 1 && slotOf(node)) || parentOf(node) || (node instanceof ShadowRoot ? node.host : null);
+  const lies = (node, inside) => {
+    for (let up = above(node); up; up = above(up)) {
+      if (kindOf(up) === 1 && inside(up)) return true;
+    }
+    return false;
+  };
+  const findPart = (node, at) => {
+    let part = null;
+    if (at >= MAX_DEPTH) return part;
+    for (const el of kids(node)) {
+      if (kindOf(el) !== 1) continue;
+      if (isMain(el)) return isMain;
+      if (!part && isArticle(el) && !lies(el, isAside)) part = isArticle;
+      const within = findPart(el, at + 1);
+      if (within === isMain) return isMain;
+      part = part || within;
+    }
+    return part;
+  };
+  const mostlyLinks = (aside) => {
+    let all = 0;
+    let linked = 0;
+    const count = (node, inLink, at) => {
+      if (kindOf(node) === 3) {
+        const n = (node.nodeValue.match(/[\p{L}\p{Nd}]/gu) || []).length;
+        all += n;
+        if (inLink) linked += n;
+        return;
+      }
+      if (kindOf(node) !== 1 || at >= MAX_DEPTH || SKIP.has(nameOf(node)) || hidden(node)) return;
+      const link = inLink || (nameOf(node) === 'a' && attribute(node, 'href') !== null);
+      for (const child of kids(node)) count(child, link, at + 1);
+    };
+    count(aside, false, level);
+    return linked * 4 > all * 3;
+  };
+  let part; // what marks the main part, looked for when the first <aside> is met
+  let unplaced = false; // an <aside> was read on a page that marks none
+  let noneUnplaced = false; // read none there
+  const beside = (aside) => {
+    if (part === undefined) part = findPart(document.documentElement, 0);
+    if (part) return !lies(aside, part);
+    if (noneUnplaced || mostlyLinks(aside)) return true;
+    unplaced = true;
+    return false;
+  };
+  const leftOut = (el) => SKIP.has(nameOf(el)) || hidden(el) || (isAside(el) && beside(el));
 
   // Preformatted text keeps its spaces and line breaks. What is hidden in it, a gutter of line
   // numbers for one, is left out as anywhere else.
@@ -86,7 +151,7 @@
     const walk = (n, at) => {
       if (kindOf(n) === 3) { out += n.nodeValue; return; }
       if (kindOf(n) !== 1) return;
-      if (SKIP.has(nameOf(n)) || hidden(n)) return;
+      if (leftOut(n)) return;
       if (nameOf(n) === 'br') { out += '\n'; return; }
       if (at >= MAX_DEPTH) { deep = true; return; }
       for (const child of childrenOf(n)) walk(child, at + 1);
@@ -133,11 +198,6 @@
       if (texts.some((t) => t)) push(texts.join(' | '));
       return;
     }
-    if (tag === 'slot') {
-      const assigned = node.assignedNodes({ flatten: true });
-      for (const child of (assigned.length ? assigned : node.childNodes)) visit(child);
-      return;
-    }
     const heading = /^h[1-6]$/.test(tag) ? Number(tag[1]) : 0;
     const item = tag === 'li';
     const block = heading || item || BLOCK.has(tag);
@@ -145,7 +205,6 @@
     if (heading) prefix = '#'.repeat(heading) + ' ';
     if (item) prefix = '  '.repeat(Math.max(0, depth - 1)) + '- ';
     if (tag === 'ul' || tag === 'ol') depth += 1;
-    // An open shadow tree is what the element shows; its slots bring the element's own children in.
     for (const child of kids(node)) visit(child);
     if (tag === 'ul' || tag === 'ol') depth -= 1;
     if (block) flush();
@@ -155,15 +214,35 @@
     if (cut) return;
     if (kindOf(node) === 3) { line += node.nodeValue; return; }
     if (kindOf(node) !== 1) return;
-    const tag = nameOf(node);
-    if (SKIP.has(tag) || hidden(node)) return;
+    if (leftOut(node)) return;
     if (level >= MAX_DEPTH) { deep = true; return; }
     level += 1;
-    try { element(node, tag); } finally { level -= 1; }
+    try { element(node, nameOf(node)); } finally { level -= 1; }
   };
 
-  if (document.body) visit(document.body);
-  flush();
+  const read = () => {
+    lines.length = 0;
+    line = '';
+    prefix = '';
+    size = 0;
+    depth = 0;
+    cut = false;
+    deep = false;
+    if (document.body) visit(document.body);
+    flush();
+    return { text: whole(lines.join('\n')), truncated: cut || deep };
+  };
+  // An empty shell is what the keeper takes for one here: a script that runs and no text at all, or
+  // little text and few links. While the rest of the page is one, an <aside> is no sign that the
+  // page is there: it stands beside what the script will build.
+  const RUNS = /^(|module|(text|application)\/(x-)?(java|ecma)script|text\/(javascript1\.[0-5]|jscript|livescript))$/i;
+  let body = read();
+  if (unplaced && [...document.scripts].some((script) => RUNS.test(script.type.trim()))) {
+    noneUnplaced = true;
+    const rest = read();
+    const bytes = new TextEncoder().encode(rest.text).length;
+    if (!rest.truncated && (bytes === 0 || (bytes < 400 && document.links.length <= 2))) body = rest;
+  }
 
   const links = [];
   const seen = new Set();
@@ -180,8 +259,8 @@
   if (document.doctype) html = '<!DOCTYPE ' + document.doctype.name + '>\n' + html;
   const out = {
     title: whole(document.title),
-    text: whole(lines.join('\n')),
-    truncated: cut || deep,
+    text: body.text,
+    truncated: body.truncated,
     links,
     html_bytes: new TextEncoder().encode(html).length,
   };
