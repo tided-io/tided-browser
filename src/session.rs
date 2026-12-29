@@ -186,6 +186,8 @@ struct Net {
     moves: usize,
     /// Where the page wanted to go when it had sent its frame on too often.
     astray: Option<String>,
+    /// Whether the wait is over: the frame stays where it is while the page is read.
+    reading: bool,
     nav_started: Instant,
     last: Option<Instant>,
     loaded: Option<Instant>,
@@ -359,11 +361,13 @@ impl Run<'_> {
                     && params["frameId"].as_str() == Some(self.net.frame.as_str());
                 // Once the frame shows a document, a request for another is the page sending it
                 // on, unless it is the next hop of a redirect.
-                let moves = document
-                    && self.net.committed.is_some()
-                    && params["redirectedRequestId"].as_str().is_none();
+                let later = document && self.net.committed.is_some();
+                let moves = later && params["redirectedRequestId"].as_str().is_none();
                 self.net.requests += 1;
                 let verdict = match judge(&url, kind, self.policy) {
+                    _ if later && self.net.reading => {
+                        Verdict::Stay(format!("{url}: not followed while the page was read"))
+                    }
                     Verdict::Go(_) if moves && self.net.moved_enough(&url) => {
                         // A page that only loads itself again is read as it stands. One that
                         // wants to go elsewhere is not at its end.
@@ -923,6 +927,7 @@ pub fn read(
         asked: Vec::new(),
         moves: 0,
         astray: None,
+        reading: false,
         nav_started: Instant::now(),
         last: None,
         loaded: None,
@@ -1047,6 +1052,7 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
         run.net.committed = nav["loaderId"].as_str().map(str::to_string);
     }
     let wait = run.settle(opts.settle, opts.deferred, &opts.wait_selector)?;
+    run.net.reading = true;
     page.settled = wait.settled;
     page.selector = wait.selector;
     page.waited = wait.waited;
@@ -2811,6 +2817,46 @@ pub mod tests {
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
         assert!(page.refused.is_empty(), "{:?}", page.refused);
         assert_eq!(documents(&sent.lock().unwrap()), (10, 0));
+    }
+
+    #[test]
+    fn a_frame_stays_where_it_is_while_the_page_is_read() {
+        for (address, redirect) in [
+            ("http://example.org/next", Value::Null),
+            // The next hop of a move that was let through before.
+            ("http://example.org/hop", json!("f-8")),
+            // An address the guard refuses would take the frame to the engine's own page.
+            ("http://10.0.0.1/secret", Value::Null),
+        ] {
+            let mut inner = browser(Served::default());
+            let (script, sent) = Script::new(move |command: &Value| {
+                let mut out = inner(command);
+                // The page sends its frame on after its answer was checked and before the
+                // reader runs.
+                if command["method"] == "Page.createIsolatedWorld" {
+                    let mut params = json!({ "requestId": "f-9", "frameId": "frame", "request": { "url": address }, "resourceType": "Document" });
+                    if !redirect.is_null() {
+                        params["redirectedRequestId"] = redirect.clone();
+                    }
+                    out.insert(0, event("Fetch.requestPaused", params));
+                }
+                out
+            });
+            let mut cdp = Cdp::new(Box::new(script));
+            let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+            assert_eq!(page.text, "# Heading\nBody text.");
+            assert_eq!(
+                page.refused,
+                [format!("{address}: not followed while the page was read")]
+            );
+            let sent = sent.lock().unwrap();
+            let given_up = sent_with(&sent, "Fetch.failRequest");
+            assert_eq!(given_up.len(), 1);
+            assert_eq!(
+                given_up[0]["params"],
+                json!({ "requestId": "f-9", "errorReason": "Aborted" })
+            );
+        }
     }
 
     #[test]
