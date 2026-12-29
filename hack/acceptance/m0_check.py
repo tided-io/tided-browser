@@ -132,6 +132,8 @@ line one
 Next page Refresh
 """
 
+NOTICE_TEXT = "# Harbour notice\nThe slipway is closed on Monday.\n"
+
 
 @case("a static page is read as structured text with its status")
 def _():
@@ -229,6 +231,24 @@ def _():
     a = run({"source": "/timermove.html"})
     fetched(a)
     eq((a.get("final_url"), a.text()), (SITE + "/static.html", STATIC_TEXT), "moved from a timer")
+    # The page it goes to may take longer to answer than the wait that is named.
+    a = run({"source": "/slowmove.html", "render_wait_ms": 1000})
+    fetched(a)
+    eq((a.get("final_url"), a.text()), (SITE + "/slow.html", "Tide report.\n"), "moved to a slow page")
+    # Going back is a move like any other.
+    a = run({"source": "/forth.html"})
+    fetched(a)
+    eq((a.get("final_url"), a.text()), (SITE + "/forth.html", "Tide report.\n"), "gone back to")
+    # Around the moment the driver closes the count of timers: whichever comes first, the page
+    # that is read is whole, with the text that its own timer brings.
+    for ms in (505, 515, 525):
+        a = run({"source": "/closemove.html?%d" % ms})
+        fetched(a)
+        assert a.text() in ("Before.\n", "Early text.\nLate text.\n"), (ms, a.text())
+    # A page that was held for the selector and not for its timer leaves that wait to the next.
+    a = run({"source": "/stopover.html", "wait_selector": "#notice"})
+    fetched(a)
+    eq((a.get("final_url"), a.text()), (SITE + "/timer.html", NOTICE_TEXT), "moved after a timer")
 
 
 def loads(path, request):
@@ -248,6 +268,10 @@ def _():
     a, n = loads("/reloadslow.html", {})
     fetched(a)
     eq((n, a.text(), a.trace["refused"]), (1, "Tide report.\nLoad 1.\n", [SITE + "/reloadslow.html: not loaded again"]), "from a timer")
+    # The same at an address its scripts have put in place of its own.
+    a, n = loads("/reloadview.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (1, "Tide report.\nLoad 1.\n", [SITE + "/reloadview.html?view=1: not loaded again"]), "at the address it shows")
     # From a timer, for each reason to load a quiet page again: it has changed its cookies, it
     # shows no text, or the element that is waited for is not in it. The timers of the next
     # document are not waited for, so it does not come to ask a third time.
@@ -268,6 +292,21 @@ def _():
         a, n = loads("/reloadlate.html", {"query": "?%d" % ms})
         fetched(a)
         assert a.text().startswith("Tide report.\nLoad ") and n <= 2, (ms, n, a.text())
+    # As often as it can: the wait still ends, and the trace counts what was let through.
+    a, n = loads("/reloadoften.html", {})
+    fetched(a)
+    assert a.text().startswith("Tide report.\nLoad ") and n <= 2, (n, a.text())
+    assert a.trace["waited_ms"] < 12500 and a.trace["requests"] <= n + 1, a.trace
+
+
+@case("a redirect to its own address and a form posted to it are no loads of a page")
+def _():
+    a, n = loads("/zone.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (3, "Tide report.\n", []), "a redirect")
+    a, n = loads("/form.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (2, "Tide report.\n", []), "a form")
 
 
 @case("a page that keeps sending its frame on is a failure, never content")
@@ -281,6 +320,11 @@ def _():
     a, n = loads("/there.html", {})
     failed(a, "failed_permanent", "redirect_refused")
     eq((n, hits()["paths"].get("/back.html", 0) - before), (2, 2), "requests for the two pages")
+    # A page that loads itself again before it has loaded. The engine leaves off reading it at
+    # that script, so the page is there only in part.
+    a, n = loads("/reloadearly.html", {})
+    failed(a, "failed_permanent", "redirect_refused")
+    eq(n, 2, "requests for a page that does not come to load")
 
 
 @case("a page that sends the frame to an address that does not load is a failure, never content")
@@ -363,9 +407,6 @@ def _():
     fetched(a)
     eq((a.text(), a.trace["settled"]), ("Polling page.\n", "settle_time"), "poll")
     assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
-
-
-NOTICE_TEXT = "# Harbour notice\nThe slipway is closed on Monday.\n"
 
 
 @case("a page that loads its body from a timer is read with the body, with no wait named")

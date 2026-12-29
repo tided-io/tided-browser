@@ -345,10 +345,17 @@ PAGES = {
     "/reloadonce.html": ("text/html", RELOAD % "if (load === 1) again();"),
     "/reloadlate.html": ("text/html", RELOAD % "addEventListener('load', () => setInterval(again, Number(location.search.slice(1))));"),
     # Loads itself again from such a timer for a reason: it has changed its cookies, it has shown
-    # nothing yet, or what it is for comes with the second load.
+    # nothing yet, or what it is for comes with the second load. The last asks when the time to go
+    # quiet is over: until then a page is held for the element that is waited for, as well.
     "/reloadcookie.html": ("text/html", RELOAD % "setTimeout(() => { document.cookie = 'load=' + load; again(); }, 1500);"),
     "/reloadblank.html": ("text/html", "<!DOCTYPE html><title>Blank</title><script>if (sessionStorage.seen) document.write('<p>Tide report.</p>'); sessionStorage.seen = 1; setTimeout(() => location.reload(), 1500);</script>"),
-    "/reloadready.html": ("text/html", RELOAD % "if (load > 1) document.write('<p id=ready>Ready.</p>'); setTimeout(again, 1500);"),
+    "/reloadready.html": ("text/html", RELOAD % "if (load > 1) document.write('<p id=ready>Ready.</p>'); setTimeout(again, 3500);"),
+    # Loads itself again at the address it put in place of its own; before it has loaded, where
+    # the engine leaves off reading it; and as often as it can, which leaves the engine little time
+    # to answer anything else.
+    "/reloadview.html": ("text/html", RELOAD % "history.replaceState({}, '', '?view=1'); setTimeout(again, 1500);"),
+    "/reloadearly.html": ("text/html", RELOAD % "again();"),
+    "/reloadoften.html": ("text/html", RELOAD % "setTimeout(() => {}, 2000); setTimeout(() => setInterval(() => { again(); const t = performance.now(); while (performance.now() - t < 60); }, 50), 900);"),
     # Sends its frame to a new address each time, and two pages that send it to each other.
     "/onward.html": ("text/html", "<!DOCTYPE html><title>Onward</title><p>Please wait.</p><script>location.replace('/onward.html?' + (Number(location.search.slice(1)) + 1));</script>"),
     "/there.html": ("text/html", "<!DOCTYPE html><title>There</title><p>Please wait.</p><script>location.replace('/back.html');</script>"),
@@ -360,6 +367,17 @@ PAGES = {
     "/poll.html": ("text/html", "<!DOCTYPE html><title>Poll</title><p>Polling page.</p><script>setInterval(() => fetch('/api/items.json?' + Date.now()), 100);</script>"),
     "/jsmove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/static.html');</script>"),
     "/jsmissing.html": ("text/html", "<!DOCTYPE html><title>Moving</title><script>location.replace('/missing');</script>"),
+    # Sends its frame to a page that is slow to answer; at a moment the address names, to a page
+    # that sets a timer some time after it was loaded; and, after a timer of its own has run, to
+    # one that brings its text from a timer.
+    "/slowmove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/slow.html'), 100);</script>"),
+    "/closemove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>addEventListener('load', () => setInterval(() => location.replace('/starting.html'), Number(location.search.slice(1))));</script>"),
+    "/stopover.html": ("text/html", "<!DOCTYPE html><title>Moving</title><meta http-equiv='refresh' content='2;url=/timer.html'><p>Before.</p><script>setTimeout(() => {}, 600);</script>"),
+    # Goes to another page once, which goes back to it.
+    "/forth.html": ("text/html", "<!DOCTYPE html><title>Forth</title><p>Tide report.</p><script>if (!sessionStorage.went) { sessionStorage.went = 1; setTimeout(() => { location.href = '/return.html'; }, 50); }</script>"),
+    "/return.html": ("text/html", "<!DOCTYPE html><title>Back</title><p>Before.</p><script>setTimeout(() => history.back(), 50);</script>"),
+    # Posts a form to its own address.
+    "/form.html": ("text/html", "<!DOCTYPE html><title>Form</title><p>Before.</p><form method='post'></form><script>setTimeout(() => document.forms[0].submit(), 1500);</script>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),
     "/data.json": ("application/json", '{"b":[1,2],"a":"x"}'),
@@ -367,6 +385,9 @@ PAGES = {
     "/big.html": ("text/html", "<!DOCTYPE html><title>Big</title><p>" + ("tide " * 60000) + "</p>"),
     "/unicode.html": ("text/html; charset=utf-8", "<!DOCTYPE html><title>Tid\u00e9</title><p>" + ("\u6f6e\u6c50\u8868 " * 400) + "</p>"),
 }
+
+# Pages the engine may keep as they are left, to show them again when a script goes back.
+KEPT = ("/forth.html", "/return.html")
 
 REFUSALS = {
     "/missing": (404, "<!DOCTYPE html><title>Not found</title><h1>Not here</h1>", {}),
@@ -396,11 +417,23 @@ class Site(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (headers or {}).items():
+        for k, v in {"Cache-Control": "no-store", **(headers or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
+
+    def count(self, path):
+        """Notes a request for a path, and returns the user agent it named."""
+        agent = self.headers.get("User-Agent", "")
+        with LOCK:
+            HITS[path] = HITS.get(path, 0) + 1
+            AGENTS[agent] = AGENTS.get(agent, 0) + 1
+        return agent
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.count(self.path)
+        self.send(200, "text/html", "<!DOCTYPE html><title>Posted</title><p>Tide report.</p>")
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -408,13 +441,26 @@ class Site(http.server.BaseHTTPRequestHandler):
             with LOCK:
                 state = {"paths": dict(HITS), "agents": dict(AGENTS), "canary_connections": CANARY["connections"]}
             return self.send(200, "application/json", json.dumps(state))
-        agent = self.headers.get("User-Agent", "")
-        with LOCK:
-            HITS[path] = HITS.get(path, 0) + 1
-            AGENTS[agent] = AGENTS.get(agent, 0) + 1
+        agent = self.count(path)
         if path in PAGES:
             ctype, body = PAGES[path]
-            return self.send(200, ctype, body)
+            return self.send(200, ctype, body, {"Cache-Control": "no-cache"} if path in KEPT else None)
+        if path == "/zone.html":
+            # A first visit is sent to the same address with a cookie. The page then notes the
+            # reader's time zone in another one and loads itself again.
+            cookies = self.headers.get("Cookie", "")
+            if "visit=" not in cookies:
+                return self.send(302, "text/html", "", {"Location": path, "Set-Cookie": "visit=1"})
+            if "zone=" not in cookies:
+                return self.send(200, "text/html", "<!DOCTYPE html><title>Zone</title><p>Before.</p><script>document.cookie = 'zone=' + new Date().getTimezoneOffset(); addEventListener('load', () => location.reload());</script>")
+            return self.send(200, "text/html", "<!DOCTYPE html><title>Zone</title><p>Tide report.</p>")
+        if path == "/slow.html":
+            time.sleep(2.5)
+            return self.send(200, "text/html", "<!DOCTYPE html><title>Slow</title><p>Tide report.</p>")
+        if path == "/starting.html":
+            # An application that starts once its first request is answered, and then sets a timer.
+            time.sleep(0.3)
+            return self.send(200, "text/html", "<!DOCTYPE html><title>Starting</title><p>Early text.</p><script>fetch('/api/items.json').then(r => r.json()).then(() => setTimeout(() => { const p = document.createElement('p'); p.textContent = 'Late text.'; document.body.appendChild(p); }, 1500));</script>")
         if path == "/api/slow.json":
             time.sleep(2.6)
             return self.send(200, "application/json", json.dumps({"text": "Strong tides until Friday."}))
