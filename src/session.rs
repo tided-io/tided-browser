@@ -871,7 +871,10 @@ impl Run<'_> {
                 }
                 _ if moving.is_some() => {}
                 Some(at) => {
-                    if now >= next_look {
+                    let waited = now.duration_since(at);
+                    // A page can ask for itself during every look, and take its time over the
+                    // question that follows. It is not looked at past the last limit.
+                    if now >= next_look && waited < deferred {
                         if !found {
                             // The selector was tried on the empty page. An error here is of
                             // this page's making, and is no word on the selector.
@@ -885,7 +888,6 @@ impl Run<'_> {
                         // The look took time, and the frame may have moved on meanwhile.
                         continue;
                     }
-                    let waited = now.duration_since(at);
                     let quiet = self.net.in_flight.is_empty()
                         && self.net.last.is_none_or(|t| now.duration_since(t) >= QUIET)
                         && waited >= QUIET.min(settle);
@@ -3218,6 +3220,49 @@ pub mod tests {
         assert_eq!(documents(&commands), (2, 1));
         assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
         assert!(!commands.iter().any(is_question));
+    }
+
+    #[test]
+    fn a_page_that_keeps_asking_for_itself_does_not_outlast_the_wait() {
+        // A timer still to run holds the page. From then on it asks for itself while it is looked
+        // at, and is slow to say that it has no reason to.
+        let mut inner = browser(Served {
+            timers: vec![Timer {
+                at: u64::MAX,
+                events: vec![],
+            }],
+            ..Served::default()
+        });
+        let mut asked = 0;
+        let (script, sent) = Script::new(move |command: &Value| {
+            let id = &command["id"];
+            if is_question(command) {
+                return vec![
+                    json!({ "id": id, "after": 200, "result": { "result": { "type": "boolean", "value": false } } }),
+                ];
+            }
+            let mut out = inner(command);
+            if is_look(command) && expression(command).contains("t.open = false") {
+                asked += 1;
+                if asked > 1 {
+                    out.splice(0..0, document_request(asked, "http://example.org/start"));
+                }
+            }
+            if command["method"] == "Fetch.failRequest" {
+                out.push(given_up(&format!("L{asked}")));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "unfinished"));
+        // The 1.8 s this run has for a page with a timer still to run.
+        assert!(
+            page.waited >= Duration::from_millis(1800) && page.waited < Duration::from_millis(2400),
+            "{:?}",
+            page.waited
+        );
+        assert!(documents(&sent.lock().unwrap()).1 > 3);
     }
 
     #[test]
