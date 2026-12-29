@@ -368,6 +368,20 @@ pub fn flags(profile: &Path, proxy_port: u16) -> Vec<String> {
     flags
 }
 
+/// The preferences a profile starts with. A page can name addresses to be loaded ahead of a visit
+/// (speculation rules), and the engine asks for them outside the page, where no request is held
+/// and none is counted. With this it asks for none of them.
+const PREFERENCES: &str = r#"{"net":{"network_prediction_options":2}}"#;
+
+/// Makes the directory of a fresh profile, for this user only.
+fn make_profile(profile: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(profile.join("home"))?;
+    let _ = fs::set_permissions(profile, fs::Permissions::from_mode(0o700));
+    fs::create_dir(profile.join("Default"))?;
+    fs::write(profile.join("Default/Preferences"), PREFERENCES)
+}
+
 /// Starts the browser at `path` with a fresh profile under `scratch`.
 pub fn launch(
     path: &Path,
@@ -379,16 +393,11 @@ pub fn launch(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let profile = scratch.join(format!("tided-browser-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(profile.join("home")).map_err(|e| format!("profile directory: {e}"))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&profile, fs::Permissions::from_mode(0o700));
-    }
-
     let fail = |profile: &Path, what: String| {
         remove_dir(profile);
         what
     };
+    make_profile(&profile).map_err(|e| fail(&profile, format!("profile directory: {e}")))?;
     let own = std::env::current_exe().map_err(|e| {
         fail(
             &profile,
@@ -519,6 +528,18 @@ mod tests {
             .filter(|f| f.starts_with("--user-agent"))
             .collect();
         assert_eq!(named, ["--user-agent=TIDED/0.1 (+https://tided.io/bot)"]);
+    }
+
+    #[test]
+    fn a_fresh_profile_lets_a_page_load_nothing_ahead_of_a_visit() {
+        let profile = std::env::temp_dir().join(format!("tided-profile-{}", std::process::id()));
+        make_profile(&profile).unwrap();
+        let read = fs::read_to_string(profile.join("Default/Preferences"));
+        remove_dir(&profile);
+        let preferences: serde_json::Value = serde_json::from_str(&read.unwrap()).unwrap();
+        // 2 is the engine's value for never.
+        assert_eq!(preferences["net"]["network_prediction_options"], 2);
+        assert!(!profile.exists());
     }
 
     #[test]
