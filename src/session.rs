@@ -576,7 +576,11 @@ impl Run<'_> {
                         .map(str::to_string);
                 }
             }
-            "Page.loadEventFired" => self.net.loaded = Some(now),
+            // A page that writes itself anew, as with `document.open`, fires the event again. It
+            // is still one document, and has the time of one.
+            "Page.loadEventFired" => {
+                self.net.loaded.get_or_insert(now);
+            }
             "Page.domContentEventFired" => self.net.dom_ready = true,
             "Page.javascriptDialogOpening" => {
                 // A dialog stops the page until it is answered; the answer is always "no".
@@ -2290,6 +2294,29 @@ pub mod tests {
                 && started.elapsed() < Duration::from_secs(5)
         );
         // The longer limit is for a timer that is still to run. This page has none.
+        assert!(
+            page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(1200),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    #[test]
+    fn a_page_that_loads_itself_anew_in_place_has_the_time_of_one_document() {
+        // The page writes itself anew every 300 ms, and each time the engine reports a load
+        // event and some requests.
+        let again = |n: u64| {
+            let mut events = json_request(&format!("X{n}"), "http://example.org/api");
+            events.push(event("Page.loadEventFired", json!({})));
+            (n * 300, events)
+        };
+        let (script, _) = Script::new(browser(Served {
+            after: (1..20).map(again).collect(),
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.settled, "settle_time");
         assert!(
             page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(1200),
             "{:?}",
