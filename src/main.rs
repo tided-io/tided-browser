@@ -412,8 +412,8 @@ fn run(req: &Request) -> Response {
     let mut cdp = cdp::Cdp::new(Box::new(transport));
     let mut page = session::Page::default();
     let read = session::read(&mut cdp, &opts, deadline, &mut page);
-    let _ = cdp.send("Browser.close", serde_json::json!({}), "");
-    browser.finish();
+    // Ended, and not asked to close: it would then let go of the requests it still holds.
+    drop(browser);
 
     // The trace says what the run saw whether or not the page was read.
     let mut trace = Trace {

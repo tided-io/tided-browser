@@ -146,13 +146,6 @@ pub struct Browser {
     profile: PathBuf,
 }
 
-impl Browser {
-    /// Waits for the browser to leave after it was asked to close, and ends it if it does not.
-    pub fn finish(mut self) {
-        wait_for(&mut self.supervisor, Duration::from_secs(3));
-    }
-}
-
 impl Drop for Browser {
     fn drop(&mut self) {
         end_all();

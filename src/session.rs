@@ -1115,6 +1115,9 @@ const FALLBACK: &str = "(() => { const t = document.body ? document.body.innerTe
 /// Reads one page into `page`. `cdp` is connected to a browser that has no page of ours yet.
 /// When the page is not read, `page` still holds what the run saw of it: the browser, how the
 /// wait went, and the requests that were made, skipped and refused.
+///
+/// The page is left open. To close it, or its context, would let go of the requests it still
+/// holds, and the site would get them: the caller ends the browser.
 pub fn read(
     cdp: &mut Cdp,
     opts: &Options,
@@ -1447,16 +1450,6 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
         )));
     }
 
-    let _ = run
-        .cdp
-        .send("Target.closeTarget", json!({ "targetId": target_id }), "");
-    if let Some(id) = context_id {
-        let _ = run.cdp.send(
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": id }),
-            "",
-        );
-    }
     Ok(())
 }
 
@@ -2144,13 +2137,15 @@ pub mod tests {
             sent_with(&sent, "Page.handleJavaScriptDialog")[0]["params"]["accept"],
             false
         );
-        // The page ran in a context made for it, and both were closed.
+        // The page ran in a context made for it, and neither was closed: that would let go of
+        // the requests that are still held.
         assert_eq!(
             sent_with(&sent, "Target.createTarget")[0]["params"]["browserContextId"],
             "ctx"
         );
-        assert_eq!(sent_with(&sent, "Target.closeTarget").len(), 1);
-        assert_eq!(sent_with(&sent, "Target.disposeBrowserContext").len(), 1);
+        for close in ["Target.closeTarget", "Target.disposeBrowserContext"] {
+            assert!(sent_with(&sent, close).is_empty(), "{close}");
+        }
         // Every command to the page carries its session.
         assert!(sent
             .iter()
