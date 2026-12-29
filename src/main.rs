@@ -301,6 +301,11 @@ fn waits(render_wait_ms: i64) -> (u64, u64) {
     }
 }
 
+/// How long a fetch may take in all, with the time a page has to go quiet.
+fn time_for(settle_ms: u64) -> Duration {
+    BASE_TIME + Duration::from_millis(settle_ms)
+}
+
 fn run(req: &Request) -> Response {
     let started = Instant::now();
     let shape = req.shape.trim();
@@ -378,7 +383,7 @@ fn run(req: &Request) -> Response {
         }
     };
     proxy.approve(parsed.host_str().unwrap_or_default());
-    let deadline = started + BASE_TIME + Duration::from_millis(settle_ms);
+    let deadline = started + time_for(settle_ms);
     watchdog(deadline);
     let (browser, transport) =
         match browser::launch(&browser_path, proxy.port, &std::env::temp_dir()) {
@@ -762,6 +767,14 @@ mod tests {
         assert_eq!(waits(8_000), (8_000, 8_000));
         assert_eq!(waits(600), (600, 600));
         assert_eq!(waits(600_000), (60_000, 60_000));
+    }
+
+    #[test]
+    fn a_fetch_ends_before_the_keeper_would_end_it() {
+        // The keeper ends a driver after 90 s and the wait the request names. A fetch is over
+        // before that whatever was named, and has the wait on top of the time it takes without.
+        assert_eq!(time_for(waits(0).0), Duration::from_secs(78));
+        assert_eq!(time_for(waits(60_000).0), Duration::from_secs(135));
     }
 
     #[test]
