@@ -14,7 +14,7 @@ const QUIET: Duration = Duration::from_millis(500);
 /// as long.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How long one protocol command may take to be answered.
-const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const CALL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 /// How often a selector that is waited for is looked for, and the page's timers looked at.
 const PROBE_EVERY: Duration = Duration::from_millis(100);
 /// How long a page may take to answer a question of the wait. A page whose scripts keep it busy
@@ -456,6 +456,7 @@ impl Run<'_> {
                     // A navigation that is given up leaves the document in place. For any other
                     // error the engine would show a page of its own.
                     Verdict::Stay(why) => {
+                        self.net.moving = None;
                         if let Some(why) = why {
                             self.net.note(why);
                         }
@@ -690,10 +691,10 @@ impl Run<'_> {
             .and_then(|world| world["executionContextId"].as_i64())
     }
 
-    /// Puts a question of the wait to the page, in the page's own world when none is named. A
-    /// page on its way to another document is asked nothing: the engine would keep the question,
-    /// and the next document would answer it.
-    fn ask(&mut self, expression: &str, world: Option<i64>) -> Option<Value> {
+    /// Puts a question of the wait to the page, in the page's own world when none is named, and
+    /// gives it so long to answer. A page on its way to another document is asked nothing: the
+    /// engine would keep the question, and the next document would answer it.
+    fn ask(&mut self, expression: &str, world: Option<i64>, limit: Duration) -> Option<Value> {
         if self.net.moving.is_some() {
             return None;
         }
@@ -702,21 +703,21 @@ impl Run<'_> {
             params["contextId"] = json!(id);
         }
         let session = self.session.clone();
-        self.call_within(&session, "Runtime.evaluate", params, LOOK_TIMEOUT)
+        self.call_within(&session, "Runtime.evaluate", params, limit)
             .ok()
     }
 
     /// Whether an element matches the selector now. An error says that the engine does not take
-    /// the selector.
-    fn selector_is_there(&mut self, selector: &str) -> Result<bool, Failure> {
+    /// the selector. Each of the two commands this takes may be answered for as long as `limit`.
+    fn selector_is_there(&mut self, selector: &str, limit: Duration) -> Result<bool, Failure> {
         // `document.querySelector` is the page's own form where a form has that name, in every
         // world.
         let expression = format!(
             "!!Document.prototype.querySelector.call(document, {})",
             Value::String(selector.to_string())
         );
-        let world = self.world(LOOK_TIMEOUT);
-        let Some(answer) = world.and_then(|world| self.ask(&expression, Some(world))) else {
+        let world = self.world(limit);
+        let Some(answer) = world.and_then(|world| self.ask(&expression, Some(world), limit)) else {
             return Ok(false);
         };
         if answer.get("exceptionDetails").is_some() {
@@ -758,7 +759,7 @@ impl Run<'_> {
         };
         let expression = TIMERS_LOOK.replace("__CLOSES__", &closes);
         let document = self.net.committed.clone();
-        let Some(answer) = self.ask(&expression, None) else {
+        let Some(answer) = self.ask(&expression, None, LOOK_TIMEOUT) else {
             return;
         };
         // Another document has taken the frame meanwhile and answered in place of the one that
@@ -800,11 +801,9 @@ impl Run<'_> {
     /// or it has changed its cookies, by which a page tells the server that it may go on. A page
     /// that does not answer the question has given no reason.
     fn load_again(&mut self, url: &str, found: bool) -> Result<(), String> {
-        // Its own request was given up, so the frame is not on its way.
-        self.net.moving = None;
         let reason = !found
             || self
-                .ask(RELOAD_REASON, None)
+                .ask(RELOAD_REASON, None, LOOK_TIMEOUT)
                 .is_some_and(|answer| answer["result"]["value"].as_bool() == Some(true));
         if reason {
             let session = self.session.clone();
@@ -815,6 +814,25 @@ impl Run<'_> {
             self.net.note(format!("{url}: not loaded again"));
         }
         Ok(())
+    }
+
+    /// Looks for an element that was not found once more as the wait ends, and gives the page
+    /// longer to answer. It may have been too busy to until now, or on its way to an address that
+    /// brought nothing. Says whether the wait is over: it is not when the page has meanwhile sent
+    /// its frame on, or asked for itself and has to be asked why.
+    fn last_look(&mut self, selector: &str, found_in: &mut Option<String>) -> bool {
+        let document = self.net.committed.clone();
+        if selector.is_empty() || *found_in == document {
+            return true;
+        }
+        let there = self.selector_is_there(selector, CALL_TIMEOUT);
+        *found_in = document.clone().filter(|_| there.unwrap_or(false));
+        let net = &self.net;
+        net.committed == document
+            && net.moving.is_none()
+            && net.again.is_none()
+            && net.astray.is_none()
+            && net.gone.is_none()
     }
 
     /// How a wait that ends now went, for a page that loaded at `loaded`.
@@ -858,10 +876,10 @@ impl Run<'_> {
         // The document the selector was found in: a match in one says nothing of the next.
         let mut found_in: Option<String> = None;
         let mut next_look = Instant::now();
-        let named = |found: bool| {
+        let named = |found_in: &Option<String>| {
             if selector.is_empty() {
                 ""
-            } else if found {
+            } else if found_in.is_some() {
                 "found"
             } else {
                 "missing"
@@ -880,6 +898,11 @@ impl Run<'_> {
                 self.load_again(&url, found)?;
             }
             let now = Instant::now();
+            if now >= self.deadline {
+                return Err(Failure::Timeout(
+                    "the page took longer than the time this fetch has".into(),
+                ));
+            }
             let moving = self.net.moving.as_ref().map(|(_, began)| *began);
             match self.net.loaded {
                 _ if moving.is_some_and(|began| now.duration_since(began) >= LOAD_TIMEOUT) => {
@@ -899,7 +922,10 @@ impl Run<'_> {
                             // The selector was tried on the empty page: an error here is no
                             // word on it.
                             let document = self.net.committed.clone();
-                            if self.selector_is_there(selector).unwrap_or(false) {
+                            if self
+                                .selector_is_there(selector, LOOK_TIMEOUT)
+                                .unwrap_or(false)
+                            {
                                 found_in = document;
                             }
                         }
@@ -931,14 +957,17 @@ impl Run<'_> {
                         }
                     };
                     if waited >= ceiling {
-                        return Ok(self.ended("settle_time", named(found), at));
+                        if !self.last_look(selector, &mut found_in) {
+                            continue;
+                        }
+                        return Ok(self.ended("settle_time", named(&found_in), at));
                     }
                     let ran_lately = self
                         .timers
                         .done_at
                         .is_some_and(|t| now.saturating_duration_since(t) < QUIET);
                     if found && quiet && !self.timers.pending && !ran_lately {
-                        return Ok(self.ended("quiet", named(found), at));
+                        return Ok(self.ended("quiet", named(&found_in), at));
                     }
                     self.timers.held |= waited >= settle || (found && quiet);
                 }
@@ -946,10 +975,12 @@ impl Run<'_> {
                     if self.net.dom_ready {
                         // The selector was never looked for in this document: the wait for it
                         // starts at the load event, which did not come.
-                        let found = found || self.selector_is_there(selector).unwrap_or(false);
+                        if !self.last_look(selector, &mut found_in) {
+                            continue;
+                        }
                         return Ok(Wait {
                             settled: "load_timeout",
-                            selector: named(found),
+                            selector: named(&found_in),
                             waited: Duration::ZERO,
                             deferred: "",
                             deferred_for: Duration::ZERO,
@@ -961,11 +992,6 @@ impl Run<'_> {
                     )));
                 }
                 None => {}
-            }
-            if now >= self.deadline {
-                return Err(Failure::Timeout(
-                    "the page took longer than the time this fetch has".into(),
-                ));
             }
             let step = self.deadline.min(now + Duration::from_millis(50));
             if let Some(message) = self.cdp.next(step)? {
@@ -1145,7 +1171,7 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
     // A selector the engine does not take can never match, and the empty page the browser starts
     // on tells: the site is asked for nothing.
     if !opts.wait_selector.is_empty() {
-        run.selector_is_there(&opts.wait_selector)?;
+        run.selector_is_there(&opts.wait_selector, LOOK_TIMEOUT)?;
     }
 
     run.net.nav_started = Instant::now();
@@ -2932,26 +2958,260 @@ pub mod tests {
             "{:?}",
             page.waited
         );
+    }
 
-        // The question for a selector has the same limit.
-        let mut inner = browser(Served::default());
-        let mut navigated = false;
-        let (script, _) = Script::new(move |command: &Value| {
-            navigated |= command["method"] == "Page.navigate";
-            if navigated && is_probe(command) {
-                return vec![];
+    /// Whether a command is one that a page has to answer itself.
+    fn asks_the_page(command: &Value) -> bool {
+        command["method"] == "Runtime.evaluate" || command["method"] == "Page.createIsolatedWorld"
+    }
+
+    #[test]
+    fn a_page_too_busy_to_say_whether_the_element_is_there_is_asked_again_as_the_wait_ends() {
+        // The scripts of the page keep it busy for a while from its load on. What it is asked
+        // meanwhile it answers when they are done. By then three questions of the wait were given
+        // up after a second each, and the last one has waited for more than that. The last page
+        // here gets busy between the two commands that a look for the element takes.
+        for (busy, found, asked) in [
+            (4500, true, asks_the_page as fn(&Value) -> bool),
+            (60_000, false, asks_the_page),
+            (60_000, false, |command| {
+                command["method"] == "Runtime.evaluate"
+            }),
+        ] {
+            let mut inner = browser(Served::default());
+            let mut until: Option<Instant> = None;
+            let (script, _) = Script::new(move |command: &Value| {
+                let mut out = inner(command);
+                if command["method"] == "Page.navigate" {
+                    until = Some(Instant::now() + Duration::from_millis(busy));
+                }
+                if let (Some(until), true) = (until, asked(command)) {
+                    let left = until.saturating_duration_since(Instant::now());
+                    for message in &mut out {
+                        message["after"] = json!(left.as_millis() as u64);
+                    }
+                }
+                out
+            });
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/busy");
+            opts.wait_selector = "#ready".into();
+            let mut page = Page::default();
+            let started = Instant::now();
+            let got = super::read(&mut cdp, &opts, deadline(), &mut page);
+            assert_eq!(page.settled, "settle_time");
+            if found {
+                got.unwrap();
+                assert_eq!(page.selector, "found");
+                assert!(page.waited < Duration::from_secs(5), "{:?}", page.waited);
+            } else {
+                // A page that does not answer in the time one command has is not waited for.
+                assert!(matches!(got, Err(Failure::Timeout(_))), "{got:?}");
+                assert_eq!(page.selector, "missing");
+                assert!(
+                    started.elapsed() < Duration::from_secs(4) + CALL_TIMEOUT,
+                    "{:?}",
+                    started.elapsed()
+                );
             }
-            inner(command)
-        });
-        let mut cdp = Cdp::new(Box::new(script));
-        let mut opts = options("http://example.org/busy");
+        }
+    }
+
+    #[test]
+    fn a_page_that_was_on_its_way_to_no_document_is_asked_for_the_element_after_it() {
+        // As it loads, the page goes to an address that brings no document, and the answer to
+        // that comes when the time to go quiet is over. It was asked nothing until then.
+        let away = |then: fn(usize) -> bool| Moving {
+            next: |n| (n == 1).then(|| "http://example.org/file".into()),
+            takes: |n| if n == 2 { 1000 } else { 0 },
+            none: |n| n == 2,
+            has_element: then,
+            ..Moving::default()
+        };
+        let mut opts = options("http://example.org/start");
         opts.wait_selector = "#ready".into();
-        let started = Instant::now();
+        let (script, _) = Script::new(moving(away(|_| true)));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.selector, page.settled),
+            ("Document 1.", "found", "settle_time")
+        );
+        let (script, _) = Script::new(moving(away(|_| false)));
+        let mut cdp = Cdp::new(Box::new(script));
         assert!(matches!(
             read(&mut cdp, &opts, deadline()),
             Err(Failure::Timeout(_))
         ));
-        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_page_that_moves_on_as_it_is_asked_a_last_time_is_read_where_it_arrives() {
+        // The element is not in the first document. As it is looked for a last time, the page
+        // sends its frame on to the document that has it.
+        let mut inner = moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/next".into()),
+            after: |_| AT_CLOSE,
+            has_element: |n| n == 2,
+            ..Moving::default()
+        });
+        let mut loaded: Option<Instant> = None;
+        let mut left = false;
+        let (script, sent) = Script::new(move |command: &Value| {
+            // The scripted page would make its move at a look at its timers. It is made here.
+            if is_look(command) && !left {
+                return vec![
+                    json!({ "id": command["id"], "result": { "result": { "value": [0, 0, "D1"] } } }),
+                ];
+            }
+            if command["method"] == "Page.navigate" {
+                loaded = Some(Instant::now());
+            }
+            // The wait has one limit here, and what is asked after it is the last look.
+            let over = loaded.is_some_and(|at| at.elapsed() >= Duration::from_millis(600));
+            if is_probe(command) && over && !left {
+                left = true;
+                let mut look = command.clone();
+                look["params"]["expression"] = json!(TIMERS_LOOK.replace("__CLOSES__", "\"D1\""));
+                let mut out = inner(&look);
+                out.retain(|message| message["id"].is_null());
+                out.push(
+                    json!({ "id": command["id"], "result": { "result": { "value": false } } }),
+                );
+                return out;
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.wait_selector = "#ready".into();
+        opts.deferred = opts.settle;
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.selector),
+            ("Document 2.", "found")
+        );
+        assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+    }
+
+    #[test]
+    fn a_page_that_asks_for_itself_as_it_is_asked_a_last_time_is_loaded_again_for_a_reason() {
+        // A timer still to run holds the page past the time it has to go quiet, and the element is
+        // not in it. As it is looked for a last time, the page asks for itself. The engine may
+        // have given that up before the answer is there, or not yet.
+        for (there, reason, after) in [
+            (true, false, 0),
+            (true, false, 50),
+            (true, true, 50),
+            (false, false, 0),
+            (false, false, 50),
+        ] {
+            let mut inner = moving(Moving {
+                next: |n| (n == 1).then(|| "http://example.org/start".into()),
+                after: |n| if n == 1 { 60_000 } else { 0 },
+                has_element: |n| n == 2,
+                has_reason: if reason { |_| true } else { |_| false },
+                ..Moving::default()
+            });
+            let mut loaded: Option<Instant> = None;
+            let mut left = false;
+            let (script, sent) = Script::new(move |command: &Value| {
+                if command["method"] == "Page.navigate" {
+                    loaded = Some(Instant::now());
+                }
+                let over = loaded.is_some_and(|at| at.elapsed() >= Duration::from_millis(1800));
+                if is_probe(command) && over && !left {
+                    left = true;
+                    let mut out = document_request(2, "http://example.org/start").to_vec();
+                    out.push(
+                        json!({ "id": command["id"], "after": after, "result": { "result": { "value": there } } }),
+                    );
+                    return out;
+                }
+                inner(command)
+            });
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.wait_selector = "#ready".into();
+            let page = read(&mut cdp, &opts, deadline()).unwrap();
+            assert_eq!(page.selector, "found");
+            let sent = sent.lock().unwrap();
+            let reloads = sent_with(&sent, "Page.reload").len();
+            if there && !reason {
+                // It has the element now, so it is read as it stands, and the trace says so.
+                assert_eq!((page.text.as_str(), reloads), ("Document 1.", 0));
+                assert_eq!(page.refused, ["http://example.org/start: not loaded again"]);
+            } else {
+                // Without the element, or with another reason, it is loaded once more.
+                assert_eq!((page.text.as_str(), reloads), ("Document 2.", 1));
+                assert!(page.refused.is_empty(), "{:?}", page.refused);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_asks_for_itself_at_every_look_does_not_put_off_the_last_one() {
+        // It was loaded twice, and the element is in neither. From then on it asks for itself
+        // each time the element is looked for, which is given up each time.
+        let mut inner = moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/start".into()),
+            has_element: |_| false,
+            ..Moving::default()
+        });
+        let mut asked = 2;
+        let mut there = false;
+        let (script, sent) = Script::new(move |command: &Value| {
+            let mut out = inner(command);
+            there |= command["params"]["requestId"] == "f-2";
+            if there && is_probe(command) {
+                asked += 1;
+                out.splice(0..0, document_request(asked, "http://example.org/start"));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.wait_selector = "#ready".into();
+        let started = Instant::now();
+        match read(&mut cdp, &opts, deadline()) {
+            Err(Failure::Timeout(text)) => assert!(text.starts_with("nothing matched"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(documents(&sent.lock().unwrap()).1 > 2);
+    }
+
+    #[test]
+    fn an_element_that_was_found_is_not_looked_for_again() {
+        // The page has the element for a moment, and does not go quiet after that.
+        let mut inner = browser(Served {
+            extra: vec![event(
+                "Network.requestWillBeSent",
+                json!({ "requestId": "X9", "request": { "url": "http://example.org/stream" }, "type": "Fetch" }),
+            )],
+            ..Served::default()
+        });
+        let mut loaded = false;
+        let mut found = false;
+        let (script, _) = Script::new(move |command: &Value| {
+            loaded |= command["method"] == "Page.navigate";
+            if is_probe(command) && loaded {
+                let there = !std::mem::replace(&mut found, true);
+                return vec![
+                    json!({ "id": command["id"], "result": { "result": { "value": there } } }),
+                ];
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.wait_selector = "#ready".into();
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.selector, page.settled), ("found", "settle_time"));
     }
 
     #[test]
@@ -3517,9 +3777,11 @@ pub mod tests {
         let (script, sent) = Script::new(move |command: &Value| {
             let id = &command["id"];
             if is_question(command) {
-                return vec![
-                    json!({ "id": id, "after": 200, "result": { "result": { "type": "boolean", "value": false } } }),
-                ];
+                // It asks for itself during that as well.
+                asked += 1;
+                let mut out = document_request(asked, "http://example.org/start").to_vec();
+                out.push(json!({ "id": id, "after": 200, "result": { "result": { "type": "boolean", "value": false } } }));
+                return out;
             }
             let mut out = inner(command);
             if is_look(command) && closes(expression(command), "D1") {
@@ -3782,6 +4044,25 @@ pub mod tests {
             Err(Failure::Render(text)) => assert!(text.contains("another document"), "{text}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_fetch_ends_when_its_time_is_over() {
+        // Each document is there in time and sends the frame on to the next one.
+        let (script, _) = Script::new(moving(Moving {
+            next: |n| Some(format!("http://example.org/{n}")),
+            takes: |_| 400,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let time = Instant::now() + Duration::from_secs(1);
+        match read(&mut cdp, &options("http://example.org/start"), time) {
+            Err(Failure::Timeout(text)) => {
+                assert_eq!(text, "the page took longer than the time this fetch has")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(time.elapsed() < Duration::from_millis(300));
     }
 
     #[test]
