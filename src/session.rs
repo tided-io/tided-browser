@@ -1181,6 +1181,22 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
             refused: true,
         });
     }
+    // A document the browser only shows the source of (JSON, XML, plain text) is read as the
+    // text the server sent. One that is no text at all is not read, whatever was waited for.
+    let source = if is_html(&page.mime) {
+        None
+    } else {
+        let body = run
+            .call("Network.getResponseBody", json!({ "requestId": loader }))
+            .map_err(Failure::Render)?;
+        if body["base64Encoded"].as_bool() == Some(true) {
+            return Err(Failure::NotText {
+                mime: page.mime.clone(),
+                url: page.final_url.clone(),
+            });
+        }
+        Some(body["body"].as_str().unwrap_or("").to_string())
+    };
     // The page answered, and the element the caller waits for is not in it. What is there is
     // not the page that was asked for, and is not handed on as if it were.
     if wait.selector == "missing" {
@@ -1236,19 +1252,7 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
         }
     }
 
-    // A document the browser only shows the source of (JSON, XML, plain text) is read as the
-    // text the server sent.
-    if !is_html(&page.mime) {
-        let body = run
-            .call("Network.getResponseBody", json!({ "requestId": loader }))
-            .map_err(Failure::Render)?;
-        let text = body["body"].as_str().unwrap_or("");
-        if body["base64Encoded"].as_bool() == Some(true) {
-            return Err(Failure::NotText {
-                mime: page.mime.clone(),
-                url: page.final_url.clone(),
-            });
-        }
+    if let Some(text) = source {
         let units: Vec<u16> = text.encode_utf16().collect();
         page.html_bytes = text.len();
         page.html = None;
@@ -2075,6 +2079,31 @@ pub mod tests {
             Err(Failure::NotText { mime, .. }) => assert_eq!(mime, "application/pdf"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_document_that_is_no_text_is_that_and_not_a_missing_selector() {
+        let served = |mime| Served {
+            mime,
+            selector_at: u64::MAX,
+            ..Served::default()
+        };
+        let mut opts = options("http://example.org/paper");
+        opts.wait_selector = "#never".into();
+        // Another try would bring the same document, so it is not answered as a timeout.
+        let (script, _) = Script::new(browser(served("application/pdf")));
+        let mut cdp = Cdp::new(Box::new(script));
+        assert!(matches!(
+            read(&mut cdp, &opts, deadline()),
+            Err(Failure::NotText { .. })
+        ));
+        // Where the document is text, the selector was what made it the page to read.
+        let (script, _) = Script::new(browser(served("application/json")));
+        let mut cdp = Cdp::new(Box::new(script));
+        assert!(matches!(
+            read(&mut cdp, &opts, deadline()),
+            Err(Failure::Timeout(_))
+        ));
     }
 
     /// A browser whose navigation fails after the events given.
