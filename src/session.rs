@@ -275,7 +275,7 @@ impl Timers {
         self.pending || !self.owed.is_empty()
     }
 
-    /// A request was answered, or ended without an answer. When it began as a counted timer ran,
+    /// A request was answered, or failed without an answer. When it began as a counted timer ran,
     /// that is when the timer's work was last seen. The answer is what is waited for and not
     /// the end of the request: the engine reports no end for a request whose body the page does
     /// not read, and the body of one it does read has the grace that follows.
@@ -523,7 +523,6 @@ impl Run<'_> {
             "Network.loadingFinished" => {
                 let id = text(&params["requestId"]);
                 self.net.in_flight.remove(&id);
-                self.timers.request_answered(&id, now);
                 self.net.finished.insert(id);
                 self.net.last = Some(now);
             }
