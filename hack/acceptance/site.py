@@ -357,8 +357,8 @@ for (const [name, mode, html] of [
 # nothing. A page that marks none has its limits too: the share of the links, in any script and
 # through a slot, and a page that is still an empty shell or was one.
 ASIDES = {
-    "main": '<article><aside>Teaser.</aside></article><main><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside>'
-            '<pre>06:12 <aside>high water</aside></pre></main><aside>Sponsored.</aside><pre>06:40<aside>Sponsored.</aside></pre>',
+    "main": '<article><aside>Teaser.</aside></article><div><main><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside>'
+            '<pre>06:12 <aside>high water</aside></pre></main></div><aside>Sponsored.</aside><pre>06:40<aside>Sponsored.</aside></pre>',
     "role": '<aside>Sponsored.</aside><div role=" Main"><p>Moor at berth 4.</p><aside><aside>Caution: the ramp is steep.</aside></aside></div>',
     "article": '<svg><slot></slot></svg><article><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside></article><aside>Latest posts.</aside>',
     "shadow": '<aside>Sponsored.</aside><tide-page><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside></tide-page><script>'
@@ -372,7 +372,8 @@ ASIDES = {
     "form": '<aside>Sponsored.</aside><main><form><p>Moor at berth 4.</p><aside>Caution: the ramp is steep.</aside>'
             '<input name="parentNode"><input name="assignedSlot"><input name="getAttribute"></form></main>',
     "share": '<h1>Tides</h1><aside>Also: <a href="/a">Tides of July 4</a></aside><aside>Also: <a href="/b">Tides of July 14</a></aside>'
-             '<aside><a href="/c">\u5165\u6e2f\u6642\u523b\u8868</a> <a href="/d">\u6f6e\u4f4d\u3068\u5929\u6c17</a></aside>',
+             '<aside><a href="/c">\u5165\u6e2f\u6642\u523b\u8868</a> <a href="/d">\u6f6e\u4f4d\u3068\u5929\u6c17</a></aside>'
+             '<aside><a id="n4">Berth 4 is closed.</a></aside>',
     "slot": '<h1>Berths</h1><tide-topics><a href="/a">Mooring and berths</a> <a href="/b">Tides and weather</a> <a href="/c">Harbour dues</a></tide-topics><script>'
             "customElements.define('tide-topics', class extends HTMLElement { constructor() { super();"
             " this.attachShadow({mode: 'open'}).innerHTML = '<aside><p>More</p><slot></slot></aside>'; } });</script>",
@@ -382,6 +383,10 @@ ASIDES = {
              "document.getElementById('root').textContent = 'High water at noon. '.repeat(30);</script>",
     "linked": '<aside>Berth 4 is closed.</aside><p><a href="/a">Tides</a> <a href="/b">Berths</a> <a href="/c">Dues</a></p><script>/* Short, and there. */</script>',
     "data": '<aside>Berth 4 is closed.</aside><p>Tides</p><script type="application/json">{"berth": 4}</script>',
+    "module": '<aside>Berth 4 is closed.</aside><div id="root">Loading</div><script type="module">/* Nor here. */</script>',
+    # 395 bytes and 407 bytes beside the note.
+    "short": '<aside>Berth 4 is closed.</aside><p>%s</p><script>/* All there. */</script>' % ("High water. " * 33),
+    "long": '<aside>Berth 4 is closed.</aside><p>%s</p><script>/* All there. */</script>' % ("High water. " * 34),
 }
 
 # A form whose controls have the names of its own properties. The engine answers with the control

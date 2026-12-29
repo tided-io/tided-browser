@@ -626,7 +626,7 @@ def _():
         ("form", note),
         # No main part: a list of links is left out, and any other aside is read.
         ("none", "# Releases\nLatest release: 7.4\n"),
-        ("share", "# Tides\nAlso: Tides of July 4\n"),
+        ("share", "# Tides\nAlso: Tides of July 4\nBerth 4 is closed.\n"),
         ("slot", "# Berths\n"),
         # Beside a script's empty shell it is no sign of the page, and beside what the script built it is.
         ("shell", "Loading\n"),
@@ -634,14 +634,21 @@ def _():
         ("built", "Berth 4 is closed.\n" + " ".join(["High water at noon."] * 30) + "\n"),
         ("linked", "Berth 4 is closed.\nTides Berths Dues\n"),
         ("data", "Berth 4 is closed.\nTides\n"),
+        ("module", "Loading\n"),
+        ("short", " ".join(["High water."] * 33) + "\n"),
+        ("long", "Berth 4 is closed.\n" + " ".join(["High water."] * 34) + "\n"),
     ):
         a = run({"source": "/asides/%s.html" % name})
         fetched(a)
         eq((a.text(), a.trace.get("reader")), (want, "script"), name)
-    # A page that is cut at the limit is not a short one.
+    # A page that is cut at the limit is not a short one. An empty shell is still one when it is
+    # what stands beside it that is cut.
     a = run({"source": "/asides/built.html", "max_bytes": 100})
     fetched(a)
     assert a.text().startswith("Berth 4 is closed.\nHigh water") and len(a.text()) <= 100, a.text()
+    a = run({"source": "/asides/shell.html", "max_bytes": 16})
+    fetched(a)
+    eq((a.text(), bool(a.get("reader_truncated"))), ("Loading\n", False), "a note longer than the limit")
 
 
 @case("a form with controls named like its own properties is read as any other")
