@@ -238,6 +238,51 @@ def loads(path, request):
     return a, hits()["paths"].get(path, 0) - before
 
 
+@case("a page that goes on loading itself again is asked for twice at most, and read")
+def _():
+    # At once: the third request is given up, and the page is read as it stands.
+    a, n = loads("/reload.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (2, "Tide report.\nLoad 2.\n", [SITE + "/reload.html: not loaded again"]), "at once")
+    # From a timer that is waited for: the page had gone quiet before, and is read as it stands.
+    a, n = loads("/reloadslow.html", {})
+    fetched(a)
+    eq((n, a.text(), a.trace["refused"]), (1, "Tide report.\nLoad 1.\n", [SITE + "/reloadslow.html: not loaded again"]), "from a timer")
+    # From a timer, for each reason to load a quiet page again: it has changed its cookies, it
+    # shows no text, or the element that is waited for is not in it. The timers of the next
+    # document are not waited for, so it does not come to ask a third time.
+    for path, request, text in (
+        ("/reloadcookie.html", {}, "Tide report.\nLoad 2.\n"),
+        ("/reloadblank.html", {}, "Tide report.\n"),
+        ("/reloadready.html", {"wait_selector": "#ready"}, "Tide report.\nLoad 2.\nReady.\n"),
+    ):
+        a, n = loads(path, request)
+        fetched(a)
+        eq((n, a.text(), a.trace["refused"]), (2, text, []), path)
+    # A page that needs its second load and asks for it at once.
+    a, n = loads("/reloadonce.html", {})
+    fetched(a)
+    eq((n, a.text()), (2, "Tide report.\nLoad 2.\n"), "once")
+    # Around the moment the driver reads: the frame stays where it is, whichever comes first.
+    for ms in (500, 520, 540, 560):
+        a, n = loads("/reloadlate.html", {"query": "?%d" % ms})
+        fetched(a)
+        assert a.text().startswith("Tide report.\nLoad ") and n <= 2, (ms, n, a.text())
+
+
+@case("a page that keeps sending its frame on is a failure, never content")
+def _():
+    # The first document and five moves, as many redirects as the keeper follows.
+    a, n = loads("/onward.html", {})
+    failed(a, "failed_permanent", "redirect_refused")
+    assert n == 6 and a.get("error").endswith("at last to %s/onward.html?6: redirect limit reached" % SITE), (n, a.get("error"))
+    # Two pages that send the frame to each other: neither is asked for a third time.
+    before = hits()["paths"].get("/back.html", 0)
+    a, n = loads("/there.html", {})
+    failed(a, "failed_permanent", "redirect_refused")
+    eq((n, hits()["paths"].get("/back.html", 0) - before), (2, 2), "requests for the two pages")
+
+
 @case("a page that sends the frame to an address that does not load is a failure, never content")
 def _():
     # The engine shows a page of its own for an address it could not load. That page is no

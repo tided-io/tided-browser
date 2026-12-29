@@ -258,6 +258,20 @@ TIMER_NEVER = """<!DOCTYPE html>
 </body></html>
 """
 
+# A page that loads itself again, and writes down how often it has been loaded in this browser.
+# The placeholders are the script that sets the reload up and what the page does at that moment.
+RELOAD = """<!DOCTYPE html>
+<html><head><title>Reload</title></head>
+<body><p>Tide report.</p>
+<script>
+const load = Number(sessionStorage.load || 0) + 1;
+sessionStorage.load = load;
+document.write('<p>Load ' + load + '.</p>');
+const again = () => location.reload();
+%s
+</script></body></html>
+"""
+
 # What a reader must leave out wherever it sits: hidden text and navigation inside a table cell,
 # a gutter of line numbers in preformatted text. The second table lays the page out and is read
 # as the blocks it holds.
@@ -324,6 +338,21 @@ PAGES = {
     "/chain.html": ("text/html", CHAIN),
     "/timers.html": ("text/html", TIMERS),
     "/timernever.html": ("text/html", TIMER_NEVER),
+    # Loads itself again at once, for as long as it is let; from a timer the driver counts; only
+    # the first time; and around the moment it is read.
+    "/reload.html": ("text/html", RELOAD % "setTimeout(again, 50);"),
+    "/reloadslow.html": ("text/html", RELOAD % "setTimeout(again, 1500);"),
+    "/reloadonce.html": ("text/html", RELOAD % "if (load === 1) again();"),
+    "/reloadlate.html": ("text/html", RELOAD % "addEventListener('load', () => setInterval(again, Number(location.search.slice(1))));"),
+    # Loads itself again from such a timer for a reason: it has changed its cookies, it has shown
+    # nothing yet, or what it is for comes with the second load.
+    "/reloadcookie.html": ("text/html", RELOAD % "setTimeout(() => { document.cookie = 'load=' + load; again(); }, 1500);"),
+    "/reloadblank.html": ("text/html", "<!DOCTYPE html><title>Blank</title><script>if (sessionStorage.seen) document.write('<p>Tide report.</p>'); sessionStorage.seen = 1; setTimeout(() => location.reload(), 1500);</script>"),
+    "/reloadready.html": ("text/html", RELOAD % "if (load > 1) document.write('<p id=ready>Ready.</p>'); setTimeout(again, 1500);"),
+    # Sends its frame to a new address each time, and two pages that send it to each other.
+    "/onward.html": ("text/html", "<!DOCTYPE html><title>Onward</title><p>Please wait.</p><script>location.replace('/onward.html?' + (Number(location.search.slice(1)) + 1));</script>"),
+    "/there.html": ("text/html", "<!DOCTYPE html><title>There</title><p>Please wait.</p><script>location.replace('/back.html');</script>"),
+    "/back.html": ("text/html", "<!DOCTYPE html><title>Back</title><p>Please wait.</p><script>location.replace('/there.html');</script>"),
     "/ticker.html": ("text/html", "<!DOCTYPE html><title>Ticker</title><p>Ticker page.</p><p id='t'>0</p><script>let t = 0; setInterval(() => { document.getElementById('t').textContent = String(++t); }, 200);</script>"),
     "/cross.js": ("text/javascript", "document.write('<p>Cross-host script ran.</p>');"),
     "/sw.js": ("text/javascript", SW_JS),
