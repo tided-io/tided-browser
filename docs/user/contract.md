@@ -167,10 +167,13 @@ scripts have changed its cookies.
 The text keeps the reading order of the page. Headings are `#` lines by level, list items
 `- ` lines indented by depth, table rows one line with ` | ` between cells, preformatted text a
 fenced block. A table row whose cells hold headings, lists or other blocks is laying the page
-out, and is read as those blocks. Left out, wherever they sit: scripts and styles, `nav`,
-`footer` and `aside`, form controls, images and embedded media, frames, and anything hidden.
-Text in open shadow trees is included. The document title is not part of the text; a package
-has it at the top of `outline.txt`.
+out, and is read as those blocks. Left out, wherever they sit: scripts and styles, `nav` and
+`footer`, form controls, images and embedded media, frames, and anything hidden. An `aside` in the
+main part of the page is read (a note, a footnote) and one beside it is left out (a sidebar). The
+main part is `main`, else an `article`; on a page with neither, an `aside` is read unless it is
+little more than a list of links or stands beside the empty shell of a script. Text in open shadow
+trees is included. The document title is not part of the text; a package has it at the top of
+`outline.txt`.
 
 Text longer than `max_bytes` is cut at a character boundary, inside the block that crosses the
 limit. Half of a surrogate pair in a page's text comes out as U+FFFD.
