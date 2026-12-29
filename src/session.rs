@@ -3810,6 +3810,27 @@ pub mod tests {
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
         assert_eq!((page.text.as_str(), page.settled), ("Document 2.", "quiet"));
 
+        // That the page before it had loaded, and had been parsed, says nothing of the next one.
+        let mut inner = moving(Moving {
+            next: |n| (n == 1).then(|| "http://example.org/next".into()),
+            ..Moving::default()
+        });
+        let (script, _) = Script::new(move |command: &Value| {
+            let mut out = inner(command);
+            if command["params"]["requestId"] == "f-2" {
+                out.retain(|message| {
+                    message["method"] != "Page.domContentEventFired"
+                        && message["method"] != "Page.loadEventFired"
+                });
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+            Err(Failure::Timeout(text)) => assert_eq!(text, "the page did not load in 2 s"),
+            other => panic!("{other:?}"),
+        }
+
         // An address that brings no document leaves the frame where it is, and that is read.
         let (script, _) = Script::new(moving(Moving {
             next: |n| (n == 1).then(|| "http://example.org/file".into()),
@@ -3839,6 +3860,47 @@ pub mod tests {
             other => panic!("{other:?}"),
         }
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_documents_of_frames_in_the_page_are_no_moves_of_it() {
+        // The page adds frames after it has loaded, more than a page may move, and each shows the
+        // page's own address. The last of them does not answer.
+        let frames = (2..=9).flat_map(|n| {
+            let mut asked = document_request(n, "http://example.org/start").to_vec();
+            for event in &mut asked {
+                event["params"]["frameId"] = json!("inner");
+            }
+            asked.extend((n < 9).then(|| {
+                event(
+                    "Network.loadingFinished",
+                    json!({ "requestId": format!("L{n}") }),
+                )
+            }));
+            asked
+        });
+        let (script, sent) = Script::new(browser(Served {
+            after: vec![(100, frames.collect())],
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        // It is waited for like any other request: until the page's time is up.
+        assert_eq!(
+            (page.text.as_str(), page.settled),
+            ("# Heading\nBody text.", "settle_time")
+        );
+        assert!(page.waited < Duration::from_secs(1), "{:?}", page.waited);
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        let sent = sent.lock().unwrap();
+        let let_through = sent_with(&sent, "Fetch.continueRequest");
+        for n in 2..=9 {
+            let id = format!("f-{n}");
+            assert!(
+                let_through.iter().any(|c| c["params"]["requestId"] == id),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -4192,6 +4254,19 @@ pub mod tests {
         assert_eq!(documents(&commands), (1 + MAX_MOVES, 1));
         assert!(readings(&commands).is_empty());
         drop(commands);
+
+        // So does a page that posts a form each time.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |n| Some(format!("http://example.org/{n}")),
+            posts: |_| true,
+            ..Moving::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        match read(&mut cdp, &options("http://example.org/start"), deadline()) {
+            Err(Failure::Astray { url }) => assert_eq!(url, "http://example.org/6"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(documents(&sent.lock().unwrap()), (1 + MAX_MOVES, 1));
 
         // Two pages that send the frame to each other: neither is loaded a third time.
         let (script, sent) = Script::new(moving(Moving {
