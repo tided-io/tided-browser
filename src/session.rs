@@ -174,15 +174,34 @@ struct Asked {
     over: bool,
 }
 
+/// Who asked for a document that the top frame is on its way to.
+#[derive(Clone, Copy, PartialEq)]
+enum Asker {
+    /// The page that is there. When it asked for itself, that was let through.
+    Page,
+    /// The page that is there, for itself, and nothing is decided yet.
+    Itself,
+    /// The page before it, as it was being left.
+    Before,
+    /// The driver, which loads a page again that has a reason.
+    Driver,
+}
+
 /// A document that the top frame is on its way to.
 struct Move {
-    /// The request for it, or nothing while the driver has ordered a load and the engine has not
-    /// begun it.
+    /// The request for it, or nothing while the engine has not begun a load the driver ordered.
     id: String,
     began: Instant,
-    /// Whether the frame has shown another document since the request was sent. The page that
-    /// asked is not the one that is there.
-    left: bool,
+    asker: Asker,
+}
+
+impl Move {
+    /// Whether this is a request of the page for itself that the engine is about to hold, or to
+    /// give up for the next one. It never holds one that the page's own service worker answers.
+    /// That one stays open, and the document it brings takes the frame.
+    fn will_be_given_up(&self) -> bool {
+        self.asker == Asker::Itself && self.began.elapsed() < QUIET
+    }
 }
 
 struct Net {
@@ -225,9 +244,6 @@ struct Net {
     /// The address the page shows and asked for again while it was held for its timers only. The
     /// request was given up, and the wait has yet to ask the page whether it had a reason.
     again: Option<String>,
-    /// Whether the wait found a reason and ordered a load. From then on the page's own requests
-    /// for itself are let through as well: one of them may take the place of that load.
-    reloading: bool,
     /// The moves the frame is making, in the order they were asked for. The engine gives one up
     /// for the next, but not when it is about to show its document. A move ends when a document
     /// that was asked for no earlier is there, or when its request is over.
@@ -436,7 +452,8 @@ impl Run<'_> {
                 let moves = later && !hop;
                 let posts = posts_a_form(&params["request"]);
                 let loads = moves && !posts;
-                let ours = moves && self.net.reloading;
+                let mut moving = self.net.moving.iter();
+                let asker = moving.find(|on| on.id == by).map(|on| on.asker);
                 let verdict = match judge(&url, kind, self.policy) {
                     _ if over => Verdict::Stay(None),
                     _ if later && self.net.reading => {
@@ -451,10 +468,9 @@ impl Run<'_> {
                         // it had one, so the wait starts here. When it was the page before that
                         // asked, the one that is there goes on loading; and when the address is
                         // on its way already, the frame goes on to that.
-                        let left = self.net.moving.iter().any(|on| on.left && on.id == by);
                         let coming = loads && self.net.coming(&url) > 0;
                         let again = loads && self.net.shows(&url);
-                        if coming || (again && left) {
+                        if coming || (again && asker == Some(Asker::Before)) {
                             Verdict::Stay(Some(format!("{url}: not loaded again")))
                         } else if again && (self.net.loaded.is_some() || self.net.dom_ready) {
                             self.net.loaded.get_or_insert(now);
@@ -467,11 +483,17 @@ impl Run<'_> {
                     // The page would have been read by now but for its timers. Whether it is
                     // loaded again depends on what it says, and the engine puts no question to a
                     // page that is on its way to another document: so its request is given up,
-                    // and the wait asks.
+                    // and the wait asks. A load that was ordered takes the place of what the page
+                    // asks for meanwhile.
                     Verdict::Go(_)
-                        if loads && !ours && self.timers.held && self.net.shows(&url) =>
+                        if loads
+                            && self.timers.held
+                            && asker != Some(Asker::Driver)
+                            && self.net.shows(&url) =>
                     {
-                        self.net.again = Some(url.clone());
+                        if !self.net.moving.iter().any(|on| on.asker == Asker::Driver) {
+                            self.net.again = Some(url.clone());
+                        }
                         Verdict::Stay(None)
                     }
                     other => other,
@@ -479,6 +501,11 @@ impl Run<'_> {
                 if document && !matches!(verdict, Verdict::Stay(_)) {
                     self.net.document_refused = matches!(verdict, Verdict::Refuse(_));
                     self.net.document_url.clone_from(&url);
+                    for on in self.net.moving.iter_mut().filter(|on| on.id == by) {
+                        if on.asker == Asker::Itself {
+                            on.asker = Asker::Page;
+                        }
+                    }
                     let asked = self.net.document_requests.entry(by.clone()).or_default();
                     if !posts && !asked.addresses.contains(&url) {
                         asked.addresses.push(url);
@@ -554,14 +581,27 @@ impl Run<'_> {
                 {
                     let asked = self.net.document_requests.entry(id.clone()).or_default();
                     asked.posts = posts_a_form(&params["request"]);
+                    let again = !asked.posts && self.net.shows(&text(&params["request"]["url"]));
                     let known = self.net.moving.iter().any(|on| on.id == id);
                     if self.net.committed.is_some() && !known {
-                        // The load the driver ordered, or what the page did in its place.
-                        self.net.moving.retain(|on| !on.id.is_empty());
+                        // The engine asks the page before it begins a load the driver ordered, and
+                        // a script of the page may ask for something in between. The load is the
+                        // first that no script began.
+                        let ordered = self.net.moving.iter().position(|on| on.id.is_empty());
+                        let ordered = ordered
+                            .filter(|_| params["initiator"]["type"].as_str() != Some("script"));
+                        let asker = if let Some(at) = ordered {
+                            self.net.moving.remove(at);
+                            Asker::Driver
+                        } else if again {
+                            Asker::Itself
+                        } else {
+                            Asker::Page
+                        };
                         self.net.moving.push(Move {
                             id: id.clone(),
                             began,
-                            left: false,
+                            asker,
                         });
                     }
                 }
@@ -653,8 +693,9 @@ impl Run<'_> {
                         let shown = self.net.moving.iter().position(|on| on.id == loader);
                         self.net.moving.drain(..shown.map_or(0, |at| at + 1));
                         for on in &mut self.net.moving {
-                            on.left = true;
+                            on.asker = Asker::Before;
                         }
+                        self.net.again = None;
                         self.net.committed = Some(loader.clone());
                     }
                     let asked = self.net.document_requests.get_mut(&loader);
@@ -680,7 +721,7 @@ impl Run<'_> {
             // A page that writes itself anew, as with `document.open`, fires the event again, and
             // what it wrote starts its work then: the wait starts again. It is still one document.
             // Past the time a page has to go quiet no further event does this, so a page that goes
-            // on writing itself anew has that time twice at most.
+            // on writing itself anew puts off the end of the wait by no more than that time.
             "Page.loadEventFired" => {
                 let first = *self.net.first_loaded.get_or_insert(now);
                 if self.net.loaded.is_none() || now.duration_since(first) < self.rewrite {
@@ -798,7 +839,7 @@ impl Run<'_> {
     /// gives it so long to answer. A page on its way to another document is asked nothing: the
     /// engine would keep the question, and the next document would answer it.
     fn ask(&mut self, expression: &str, world: Option<i64>, limit: Duration) -> Option<Value> {
-        if !self.net.moving.is_empty() {
+        if self.on_its_way().is_some() {
             return None;
         }
         let mut params = json!({ "expression": expression, "returnByValue": true });
@@ -910,25 +951,39 @@ impl Run<'_> {
     /// or it has changed its cookies, by which a page tells the server that it may go on. A page
     /// that does not answer the question has given no reason. Nor is there one once the page has
     /// gone elsewhere, or is on its way there: a load would call it back.
+    ///
+    /// The driver orders the load itself. The engine gives up what the page asks for until that
+    /// begins, and heeds none of its scripts from then on until it is over: a page that asks again
+    /// and again would lose each load of its own.
     fn load_again(&mut self, url: &str, found: bool) -> Result<(), String> {
         let document = self.net.committed.clone();
         let reason = !found
             || self
                 .ask(RELOAD_REASON, None, LOOK_TIMEOUT)
                 .is_some_and(|answer| answer["result"]["value"].as_bool() == Some(true));
-        if reason && self.net.moving.is_empty() && self.net.committed == document {
-            let session = self.session.clone();
-            self.net.reloading = true;
-            self.net.moving.push(Move {
-                id: String::new(),
-                began: Instant::now(),
-                left: false,
-            });
-            self.cdp.send("Page.reload", json!({}), &session)?;
-        } else {
+        let elsewhere = self.net.moving.iter().any(|on| on.asker != Asker::Itself);
+        if !reason || elsewhere || self.net.committed != document {
             self.net.note(format!("{url}: not loaded again"));
+            return Ok(());
         }
+        self.net.again = None;
+        self.net.moving.push(Move {
+            id: String::new(),
+            began: Instant::now(),
+            asker: Asker::Driver,
+        });
+        let session = self.session.clone();
+        self.cdp.send("Page.reload", json!({}), &session)?;
         Ok(())
+    }
+
+    /// When the latest of the moves the frame is making began. A page that is held for its timers
+    /// and asks for itself makes none: that request is given up.
+    fn on_its_way(&self) -> Option<Instant> {
+        let mut latest_first = self.net.moving.iter().rev();
+        latest_first
+            .find(|on| !(self.timers.held && on.will_be_given_up()))
+            .map(|on| on.began)
     }
 
     /// Looks for an element that was not found once more as the wait ends, and gives the page
@@ -944,7 +999,7 @@ impl Run<'_> {
         *found_in = document.clone().filter(|_| matches!(there, Ok(Some(true))));
         let net = &self.net;
         net.committed == document
-            && net.moving.is_empty()
+            && self.on_its_way().is_none()
             && net.again.is_none()
             && net.astray.is_none()
             && net.gone.is_none()
@@ -1018,7 +1073,14 @@ impl Run<'_> {
                     "the page took longer than the time this fetch has".into(),
                 ));
             }
-            let moving = self.net.moving.last().map(|on| on.began);
+            // A page can ask for itself without end. Once it has had the time a page has to go
+            // quiet, a request of that kind is no move to wait for.
+            let moves = &self.net.moving;
+            if !moves.is_empty() && moves.iter().all(Move::will_be_given_up) {
+                let loaded = self.net.loaded;
+                self.timers.held |= loaded.is_some_and(|at| now.duration_since(at) >= settle);
+            }
+            let moving = self.on_its_way();
             match self.net.loaded {
                 _ if moving.is_some_and(|began| now.duration_since(began) >= LOAD_TIMEOUT) => {
                     return Err(Failure::Timeout(format!(
@@ -1199,7 +1261,6 @@ pub fn read(
         moves: 0,
         astray: None,
         again: None,
-        reloading: false,
         moving: Vec::new(),
         reading: false,
         nav_started: Instant::now(),
@@ -1843,6 +1904,13 @@ pub mod tests {
                         "request": { "url": url }, "resourceType": "Document" }),
             ),
         ]
+    }
+
+    /// The same for a request that a script of the page began.
+    fn asked_by_script(n: usize, url: &str) -> [Value; 2] {
+        let [mut asked, held] = document_request(n, url);
+        asked["params"]["initiator"] = json!({ "type": "script" });
+        [asked, held]
     }
 
     /// What the browser tells as it shows the document that the n-th request brought.
@@ -4250,6 +4318,51 @@ pub mod tests {
     }
 
     #[test]
+    fn a_request_for_itself_that_will_be_given_up_does_not_hold_the_wait() {
+        // A timer still to run holds the page, and it asks for itself over and over. The engine
+        // gives each request up for the next before it has held it, so that one is always open and
+        // none ever comes to be decided on.
+        for (selector, selector_at) in [("", 0), ("#never", u64::MAX)] {
+            let mut inner = browser(Served {
+                timers: vec![Timer {
+                    at: u64::MAX,
+                    events: vec![],
+                }],
+                selector_at,
+                ..Served::default()
+            });
+            let mut asked = 1;
+            let (script, sent) = Script::new(move |command: &Value| {
+                let mut out = inner(command);
+                if is_look(command) && closes(expression(command), "D1") {
+                    if asked > 1 {
+                        out.push(given_up(&format!("L{asked}")));
+                    }
+                    asked += 1;
+                    out.push(asked_by_script(asked, "http://example.org/start")[0].clone());
+                }
+                out
+            });
+            let mut cdp = Cdp::new(Box::new(script));
+            let mut opts = options("http://example.org/start");
+            opts.wait_selector = selector.into();
+            let began = Instant::now();
+            match read(&mut cdp, &opts, deadline()) {
+                Ok(page) => assert_eq!((selector, page.settled), ("", "settle_time")),
+                Err(Failure::Timeout(why)) => assert!(why.contains("#never"), "{why}"),
+                Err(other) => panic!("{other:?}"),
+            }
+            // The 1.8 s this run has for a page with a timer still to run.
+            let took = began.elapsed();
+            assert!(
+                took >= Duration::from_millis(1800) && took < Duration::from_millis(2600),
+                "{took:?}"
+            );
+            assert_eq!(documents(&sent.lock().unwrap()), (1, 0));
+        }
+    }
+
+    #[test]
     fn a_form_that_is_posted_to_the_pages_own_address_is_no_load_of_it() {
         let mut opts = options("http://example.org/start");
         opts.deferred = Duration::from_secs(8);
@@ -4627,69 +4740,222 @@ pub mod tests {
     }
 
     #[test]
-    fn a_load_that_was_ordered_may_give_way_to_something_else_the_page_does() {
-        let held = Served {
+    fn a_page_that_asked_for_itself_is_asked_nothing_until_that_is_decided() {
+        // The engine holds the request a while after the page has sent it. The page is not held
+        // for a timer, so it will be loaded again.
+        let next = "http://example.org/next";
+        let [asked, mut held] = document_request(9, next);
+        held["after"] = json!(300);
+        let mut holds: Option<Instant> = None;
+        let asks = vec![asked, held];
+        let (script, sent) = Script::new(goes_on_to_the_ninth(
+            Served::default(),
+            200,
+            asks,
+            move |command| {
+                // The look at which it asks is answered in the same moment.
+                let at = *holds.get_or_insert_with(Instant::now);
+                let since = at.elapsed().as_millis();
+                assert!(
+                    command["method"] != "Runtime.evaluate" || !(320..480).contains(&since),
+                    "the page was asked something {since} ms after it was loaded"
+                );
+                None
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options(next), deadline()).unwrap();
+        assert_eq!(page.text, "Document 9.");
+        assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+    }
+
+    /// A page that is held for a timer.
+    fn held_for_a_timer() -> Served {
+        Served {
             timers: vec![Timer {
                 at: 60_000,
                 events: vec![],
             }],
             ..Served::default()
-        };
-        let asks = document_request(2, "http://example.org/next").to_vec();
+        }
+    }
 
-        // The page has a reason and goes on asking for itself. The load the driver orders is
-        // given up for the next of those requests, and that one brings the page.
-        let mut asked_why = 0;
-        let (script, sent) = Script::new(goes_on_to_the_ninth(
-            held.clone(),
+    /// The answer of a page to a question of the driver's.
+    fn says_yes(command: &Value) -> Value {
+        json!({ "id": command["id"], "result": { "result": { "value": true } } })
+    }
+
+    #[test]
+    fn a_page_that_goes_on_asking_for_itself_gets_the_load_that_was_ordered() {
+        // The page has a reason, and a script of it asks for it over and over: as its request
+        // before is held, and once more as the driver has ordered the load. The engine gives that
+        // one up for the load, begins it a moment later, and heeds no script of the page from then
+        // on. It may hold a request of the page before it tells what comes next, or after that.
+        let next = "http://example.org/next";
+        for held_in_time in [true, false] {
+            let mut asks = asked_by_script(2, next).to_vec();
+            asks.extend(asked_by_script(3, next).into_iter().take(1));
+            let mut asked_why = 0;
+            let mut ordered = false;
+            let (script, sent) = Script::new(goes_on_to_the_ninth(
+                held_for_a_timer(),
+                800,
+                asks,
+                move |command| {
+                    if is_question(command) {
+                        asked_why += 1;
+                        assert_eq!(asked_why, 1, "the page was asked for its reason again");
+                        let [_, held] = asked_by_script(3, next);
+                        let mut out = vec![says_yes(command)];
+                        out.insert(if held_in_time { 0 } else { 1 }, held);
+                        return Some(out);
+                    }
+                    if command["method"] == "Page.reload" {
+                        ordered = true;
+                        let done = json!({ "id": command["id"], "result": {} });
+                        let [asked, held] = asked_by_script(4, next);
+                        let mut out = vec![done, asked, given_up("L4")];
+                        out.insert(if held_in_time { 2 } else { 3 }, held);
+                        for mut message in document_request(9, next) {
+                            message["after"] = json!(300);
+                            out.push(message);
+                        }
+                        return Some(out);
+                    }
+                    assert!(
+                        !ordered || command["method"] != "Runtime.evaluate",
+                        "the page was asked something as its load was about to begin"
+                    );
+                    ordered &= command["params"]["requestId"] != "f-9";
+                    None
+                },
+            ));
+            let mut cdp = Cdp::new(Box::new(script));
+            let page = read(&mut cdp, &options(next), deadline()).unwrap();
+            assert_eq!(page.text, "Document 9.");
+            assert!(page.refused.is_empty(), "{:?}", page.refused);
+            let commands = sent.lock().unwrap();
+            assert_eq!(documents(&commands), (2, 3));
+            assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_page_is_not_loaded_again_for_what_the_page_before_it_asked_for() {
+        // The page is held for its timer. It asks for itself and goes elsewhere as it is looked
+        // at, and the next document is there before the look is answered.
+        let next = "http://example.org/next";
+        let mut inner = browser(held_for_a_timer());
+        let mut asks = Some(());
+        let mut began: Option<Instant> = None;
+        let (script, sent) = Script::new(move |command: &Value| {
+            if command["method"] == "Page.navigate" {
+                began = Some(Instant::now());
+            }
+            let mut out = inner(command);
+            let at = Duration::from_millis(800);
+            if is_look(command) && began.is_some_and(|b| b.elapsed() >= at) && asks.take().is_some()
+            {
+                for message in &mut out {
+                    message["after"] = json!(300);
+                }
+                let itself = asked_by_script(2, "http://example.org/start");
+                let elsewhere = asked_by_script(3, next);
+                out.splice(0..0, itself.into_iter().chain(elsewhere));
+            }
+            if command["params"]["requestId"] == "f-3" {
+                out.extend(document_shown(3, next));
+            }
+            out
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.final_url.as_str(), page.settled), (next, "quiet"));
+        let commands = sent.lock().unwrap();
+        assert_eq!(documents(&commands), (2, 1));
+        assert!(sent_with(&commands, "Page.reload").is_empty());
+        assert!(!commands.iter().any(is_question));
+    }
+
+    #[test]
+    fn a_request_for_itself_that_the_engine_does_not_hold_is_a_move() {
+        // The page's own service worker answers it, and takes longer than a page has to go quiet.
+        // The engine tells of the request and never holds it. The page asks once while it starts,
+        // and once when it is held for a timer. The timers of the document that comes are looked at
+        // in the first case only: a fetch waits for the timers of one document.
+        let start = "http://example.org/start";
+        let mut opts = options(start);
+        opts.settle = Duration::from_millis(900);
+        for (served, at, counted) in [
+            (Served::default(), 100, true),
+            (held_for_a_timer(), 700, false),
+        ] {
+            let mut inner = browser(served);
+            let mut began: Option<Instant> = None;
+            let mut comes: Option<Instant> = None;
+            let looks = Arc::new(Mutex::new(0));
+            let looked = looks.clone();
+            let (script, sent) = Script::new(move |command: &Value| {
+                let now = Instant::now();
+                if command["method"] == "Page.navigate" {
+                    began = Some(now);
+                }
+                if is_reading(command) {
+                    assert!(
+                        comes.is_some_and(|at| at <= now),
+                        "the page was read on its way to another document"
+                    );
+                    let value = json!({ "title": "", "text": "The app.", "truncated": false,
+                                        "links": [], "html_bytes": 8 });
+                    return vec![json!({ "id": command["id"],
+                                        "result": { "result": { "type": "string", "value": value.to_string() } } })];
+                }
+                if is_look(command) && comes.is_some_and(|at| at <= now) {
+                    *looked.lock().unwrap() += 1;
+                }
+                let mut out = inner(command);
+                let due = began.is_some_and(|b| now - b >= Duration::from_millis(at));
+                if is_look(command) && due && comes.is_none() {
+                    comes = Some(now + Duration::from_millis(1200));
+                    let mut shown = document_shown(9, start);
+                    for message in &mut shown {
+                        message["after"] = json!(1200);
+                    }
+                    out.insert(0, asked_by_script(9, start)[0].clone());
+                    out.extend(shown);
+                }
+                out
+            });
+            let mut cdp = Cdp::new(Box::new(script));
+            let page = read(&mut cdp, &opts, deadline()).unwrap();
+            assert_eq!((page.text.as_str(), page.settled), ("The app.", "quiet"));
+            assert_eq!(documents(&sent.lock().unwrap()), (1, 0));
+            assert_eq!(*looks.lock().unwrap() > 0, counted);
+        }
+    }
+
+    #[test]
+    fn a_load_that_was_ordered_may_give_way_to_a_document_the_page_made_up() {
+        // The fetch ends there, and waits for no answer to a request that was not made.
+        let asks = document_request(2, "http://example.org/next").to_vec();
+        let (script, _) = Script::new(goes_on_to_the_ninth(
+            held_for_a_timer(),
             800,
-            asks.clone(),
-            move |command| {
-                let done = json!({ "id": command["id"], "result": {} });
+            asks,
+            |command| {
                 if is_question(command) {
-                    asked_why += 1;
-                    assert_eq!(asked_why, 1, "the page was asked for its reason again");
-                    return Some(vec![
-                        json!({ "id": command["id"], "result": { "result": { "value": true } } }),
-                    ]);
+                    return Some(vec![says_yes(command)]);
                 }
-                if command["method"] == "Page.reload" {
-                    let [asked, held] = document_request(3, "http://example.org/next");
-                    return Some(vec![done, asked, held]);
-                }
-                if command["params"]["requestId"] == "f-3" {
-                    let [asked, held] = document_request(9, "http://example.org/next");
-                    return Some(vec![done, given_up("L3"), asked, held]);
-                }
-                None
+                (command["method"] == "Page.reload").then(|| {
+                    let frame = json!({ "id": "frame", "loaderId": "L7", "url": "about:blank" });
+                    vec![
+                        json!({ "id": command["id"], "result": {} }),
+                        event("Page.frameNavigated", json!({ "frame": frame })),
+                        event("Page.loadEventFired", json!({})),
+                    ]
+                })
             },
         ));
-        let mut cdp = Cdp::new(Box::new(script));
-        let page = read(&mut cdp, &options("http://example.org/next"), deadline()).unwrap();
-        assert_eq!(page.text, "Document 9.");
-        assert!(page.refused.is_empty(), "{:?}", page.refused);
-        let commands = sent.lock().unwrap();
-        assert_eq!(documents(&commands), (3, 1));
-        assert_eq!(sent_with(&commands, "Page.reload").len(), 1);
-
-        // The frame shows a document the page made up instead. The fetch ends there, and waits
-        // for no answer to a request that was not made.
-        let (script, _) = Script::new(goes_on_to_the_ninth(held, 800, asks, |command| {
-            let id = &command["id"];
-            if is_question(command) {
-                return Some(vec![
-                    json!({ "id": id, "result": { "result": { "value": true } } }),
-                ]);
-            }
-            (command["method"] == "Page.reload").then(|| {
-                let frame = json!({ "id": "frame", "loaderId": "L7", "url": "about:blank" });
-                vec![
-                    json!({ "id": id, "result": {} }),
-                    event("Page.frameNavigated", json!({ "frame": frame })),
-                    event("Page.loadEventFired", json!({})),
-                ]
-            })
-        }));
         let mut cdp = Cdp::new(Box::new(script));
         assert!(matches!(
             read(&mut cdp, &options("http://example.org/next"), deadline()),
