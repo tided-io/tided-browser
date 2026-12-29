@@ -441,6 +441,10 @@ PAGES = {
     "/framed.html": ("text/html", "<!DOCTYPE html><title>Framed</title><p>Tide report.</p><script>addEventListener('load', () => setTimeout(() => { const f = document.createElement('iframe'); f.src = '/slowmove.html'; document.body.append(f); }, 100));</script>"),
     # Goes to another page while the request for its icon is open.
     "/leaving.html": ("text/html", "<!DOCTYPE html><title>Leaving</title><link rel='icon' href='/slow.ico'><p>Before.</p><script>addEventListener('load', () => setTimeout(() => location.replace('/static.html'), 300));</script>"),
+    # Starts a worker after as many milliseconds as the address says. The page has its text from
+    # the worker a second later.
+    "/workertext.html": ("text/html", "<!DOCTYPE html><title>Worker</title><p>Tide report.</p><script>setTimeout(() => { new Worker('/workertext.js').onmessage = e => { const p = document.createElement('p'); p.textContent = e.data; document.body.append(p); }; }, Number(location.search.slice(1)));</script>"),
+    "/workertext.js": ("text/javascript", "setTimeout(() => postMessage('Strong tides until Friday.'), 1000);\n"),
     "/named.html": ("text/html", "<!DOCTYPE html><title>Named</title><p id='notice'>Tide report.</p><form name='querySelector'></form>"),
     "/timermove.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>setTimeout(() => location.replace('/static.html'), 1000);</script>"),
     "/img.html": ("text/html", "<!DOCTYPE html><title>Images</title><style>@font-face{font-family:f;src:url(/font.woff2)} p{font-family:f}</style><p>Text beside an image.</p><img src='/pixel.png'><video src='/clip.mp4'></video>"),

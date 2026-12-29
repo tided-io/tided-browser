@@ -385,6 +385,18 @@ def _():
     assert not any(d["host"] == "169.254.169.254" for d in a.trace["dials"]), "the metadata address was asked of the proxy"
 
 
+@case("the text a worker brings is read")
+def _():
+    # The page is not told of the end of the request for a worker's script, so a page with a
+    # worker is read when its 3 s are over, or 2 s after the timer that started the worker ran
+    # when that is later. It is not held for the 10 s a request of the timer's own could take.
+    for after, deferred in (0, None), (1500, "done"):
+        a = run({"source": "/workertext.html?%d" % after})
+        fetched(a)
+        eq((a.text(), a.trace["settled"], a.trace.get("deferred")), ("Tide report.\nStrong tides until Friday.\n", "settle_time", deferred), "a worker started after %d ms" % after)
+        assert a.trace["waited_ms"] < 5000, a.trace["waited_ms"]
+
+
 def canary_record(a):
     return {d["outcome"] for d in a.trace["dials"] if d["host"] == "localhost" and d["port"] == PORTS["canary"]}
 
