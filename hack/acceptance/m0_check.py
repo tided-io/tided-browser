@@ -525,6 +525,15 @@ def _():
     eq(a.trace.get("reader"), "script", "reader")
 
 
+@case("a form with controls named like its own properties is read as any other")
+def _():
+    a = run({"source": "/names.html", "capture": "package"})
+    fetched(a)
+    eq(a.text("text.txt"), "# Book a crossing\nDover to Calais\nTwo sailings a day.\nBack to the timetable.\n", "text")
+    eq(a.text("links.txt"), "%s/next.html\ttimetable\n" % SITE, "links")
+    eq(a.trace.get("reader"), "script", "reader")
+
+
 @case("half a character in a page's text does not stop the read")
 def _():
     started = time.time()

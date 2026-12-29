@@ -303,6 +303,14 @@ CELLS = """<!DOCTYPE html>
 </body></html>
 """
 
+# A form whose controls have the names of its own properties. The engine answers with the control
+# where a script asks the form for one of them.
+NAMES = """<!DOCTYPE html>
+<html><head><title>Crossings</title></head>
+<body><h1>Book a crossing</h1>
+Dover to Calais<form>Two sailings a day.%s</form>Back to the <a href="/next.html">timetable</a>.</body></html>
+""" % "".join('<input name="%s">' % n for n in ("hidden", "nodeType", "localName", "childNodes", "shadowRoot", "getAttribute"))
+
 # Text with half of a surrogate pair in it, in every place the engine passes a page's strings on.
 HALVES = """<!DOCTYPE html>
 <html><head><title>Halves</title></head>
@@ -329,6 +337,7 @@ at.textContent = 'At the bottom.';
 
 PAGES = {
     "/cells.html": ("text/html", CELLS),
+    "/names.html": ("text/html", NAMES),
     "/halves.html": ("text/html", HALVES),
     "/deep.html": ("text/html", DEEP),
     "/jsprivate.html": ("text/html", "<!DOCTYPE html><title>Moving</title><p>Before.</p><script>location.replace('http://10.255.255.1/secret');</script>"),
