@@ -65,7 +65,9 @@ sees the client the keeper read `robots.txt` for.
 
 The driver reads a page when it is done. A page is done when it is quiet: no request is in
 flight, the network has said nothing for 0.5 s, and no timer the driver counts is still to run
-or has just run.
+or has just run. The wait starts when the page has loaded. It starts again for a page that then
+loads the page proper and writes it over itself, when that comes within 3 s, or within the
+`render_wait_ms` you name.
 
 The driver counts the one-shot timers (`setTimeout`) a page sets while it starts, when their
 delay is from 0.5 s to 5 s, and a timer that the callback of such a timer sets. A page that
@@ -78,14 +80,15 @@ Two limits end the wait of a page that is not quiet:
 
 | The page | Limit when no wait is named |
 |---|---|
-| does not go quiet: a poller, a live feed | 3 s |
+| does not go quiet: a poller, a live feed, a page with a worker | 3 s |
 | has put work off: a counted timer is still to run, or a request one started has no answer yet | 10 s |
 
 `render_wait_ms` replaces both with the one wait you name. The [trace](#trace) says which way
 the wait ended and how long it was.
 
 A `wait_selector` says what makes the page ready. The driver looks for it every 0.1 s and does
-not read the page before it is there. When the wait ends without it, a page that could have
+not read the page before it is there. As the wait ends it looks a last time, and a page whose
+scripts are busy has longer to answer then. When the wait ends without it, a page that could have
 been read is answered as a `timeout` failure that names the selector and the time waited.
 Earlier builds answered such a page as read and noted `missing` in the trace, which the keeper
 does not see, so the keeper reported a fetch as done whose page the caller had said was not
@@ -125,12 +128,13 @@ sends its frame on, by script or by a refresh, is read where it ends. When it en
 address that did not load, the answer is that failure, with no files: the engine's own error
 page is never returned as content.
 
-The driver follows five such moves in one fetch, and loads no address a third time. A redirect
-to a page's own address and a form posted to it are no loads of it. A page that goes on loading
-itself again is read as it stands after its second load. When it asks for the third before the
-second has loaded, it is there only in part, and the answer is `redirect_refused`. The same
-goes for a page that wants to go elsewhere, which is not at its end. No move is followed once
-the wait is over, so the page that is read stays in place.
+The driver follows five such moves in one fetch, and none that asks for an address that was loaded
+twice. The address a redirect leads to counts as loaded, and the count stops no redirect. A form
+posted to an address is no load of it, nor is a request that brings no document, such as a
+download. A page that goes on loading itself again is read as it stands after its second load. When
+it asks for the third before the second has been parsed to its end, it is there only in part, and
+the answer is `redirect_refused`. The same goes for a page that wants to go elsewhere, which is not
+at its end. No move is followed once the wait is over, so the page that is read stays in place.
 
 A page that had gone quiet and then loads itself again from a timer, as a board does that
 refreshes itself, is read as it stands after its first load. It is loaded a second time only when
@@ -145,12 +149,12 @@ scripts have changed its cookies.
 | `failed_config` | `blocked_host` | The requested address is private, local or reserved. No browser is started. |
 | `failed_config` | `no_browser` | No Chromium-family browser was found. |
 | `failed_config` | `too_large` | The page is larger than `max_bytes` in a shape that cannot be cut (`raw`, `json`). |
-| `failed_permanent` | `redirect_refused` | The page was sent on to an address that is not read: a private address, a scheme other than `http` and `https`, or a document a script made up (`about:blank`, `blob:`). Or it kept sending its frame on: a sixth move, or a third load of an address by a page that had not loaded or wanted to go elsewhere. |
+| `failed_permanent` | `redirect_refused` | The page was sent on to an address that is not read: a private address, a scheme other than `http` and `https`, or a document a script made up (`about:blank`, `blob:`). Or it kept sending its frame on: a sixth move, or one to an address that was loaded twice, by a page that was there only in part or wanted to go elsewhere. |
 | `failed_permanent` | `content_type_mismatch` | The address serves something that is not text, a PDF for example. |
 | `failed_permanent` | `tls_failure` | The certificate or the TLS handshake failed. |
 | `failed_retryable` | `dns_failure` | The name has no address. |
 | `failed_retryable` | `connection_failed` | Nothing answered at the address, or at the address the page sent its frame on to. |
-| `failed_retryable` | `timeout` | The address, or one the page sent its frame on to, did not answer in 30 s, the selector that was waited for was not in the page when the wait ended, or the time for the fetch ran out: 75 s plus the wait the request names. |
+| `failed_retryable` | `timeout` | The address, or one the page sent its frame on to, did not answer in 30 s, the page was not parsed to its end in 30 s, the selector that was waited for was not in the page when the wait ended, or the time for the fetch ran out: 75 s plus the wait the request names. |
 | `failed_retryable` | `render_failed` | The browser did not start, ended early, or the page could not be read: it crashed, it went to another document while it was read, or its rendered HTML was asked for and could not be collected. |
 | `failed_retryable` | `unclassified` | The engine reported an error the driver has no reason for. |
 
@@ -213,7 +217,7 @@ One JSON line on standard error per fetch:
 |---|---|
 | `browser` | The engine and its version. |
 | `settled` | `quiet`: the page loaded and went quiet. `settle_time`: a limit of the wait came first. `load_timeout`: the load event never came. |
-| `waited_ms` | Milliseconds from the load event to the end of the wait. After a move they are those of the last document, and so is `deferred`. |
+| `waited_ms` | Milliseconds from the load event to the end of the wait. After a move they are those of the last document, and so is `deferred`. For a page that wrote itself over they count from the load event that started the wait again. |
 | `selector` | `found` or `missing`, when a selector was asked for. With `missing` the fetch has failed: as `timeout`, or for a reason of its own (a 404, an address that was not read). |
 | `deferred` | Present when the wait counted a timer of the page. `done`: every such timer ran or was cleared by the page, and what they asked for was answered. `unfinished`: the wait ended first. |
 | `deferred_ms` | With `deferred`: milliseconds from the load event to the last moment that work was seen going on. |

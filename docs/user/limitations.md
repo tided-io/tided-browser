@@ -53,10 +53,10 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   is there as the page goes quiet. Name a `wait_selector` and a `render_wait` for such a page. The
   same goes for a timer that runs before the page has loaded, when what it asks for takes more
   than 3 s to come.
-- **A page is followed five times when it sends its frame on, and no address is loaded a third
-  time.** One that goes on loading itself again is read as it stands after the second load; one
-  that asks for the next load before it has loaded, or keeps going elsewhere, is
-  `redirect_refused`. The two numbers cannot be set.
+- **A page is followed five times when it sends its frame on, and not when it asks for an address
+  that was loaded twice.** One that goes on loading itself again is read as it stands after the
+  second load; one that asks for the third before the second has been parsed to its end, or keeps
+  going elsewhere, is `redirect_refused`. The two numbers cannot be set.
 - **A page that goes from one document it made up to the next is not bounded by those numbers.**
   Such a document (`blob:`) asks no site for anything and comes with no request the driver could
   count. The fetch ends as `timeout` when its time is over: 78 s, with no wait named.
