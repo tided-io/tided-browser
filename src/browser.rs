@@ -531,6 +531,16 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_asks_no_keychain_for_a_key() {
+        // Without them the engine keeps a key of its own in the keychain of whoever runs it, and
+        // the system may ask that person about it.
+        let flags = flags(Path::new("/tmp/p"), 4123);
+        for want in ["--password-store=basic", "--use-mock-keychain"] {
+            assert!(flags.iter().any(|f| f == want), "missing {want}");
+        }
+    }
+
+    #[test]
     fn a_fresh_profile_lets_a_page_load_nothing_ahead_of_a_visit() {
         let profile = std::env::temp_dir().join(format!("tided-profile-{}", std::process::id()));
         make_profile(&profile).unwrap();
