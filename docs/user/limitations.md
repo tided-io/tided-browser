@@ -48,18 +48,26 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
 - **Work a page puts off is waited for only when a counted timer shows it.** The driver counts
   the one-shot timers of the top frame with a delay of 0.5 s to 5 s that a page sets while it
   starts ([contract.md](contract.md#the-wait)). Content that comes from a timer of more than
-  5 s, from a timer in a frame or a worker, from a handler given as text, from
+  5 s, from a timer in a frame, from a handler given as text, from
   `requestAnimationFrame` or `requestIdleCallback`, on scroll or on a click is read only when it
   is there as the page goes quiet. Name a `wait_selector` and a `render_wait` for such a page. The
-  same goes for a timer that runs before the page has loaded, when what it asks for takes more
-  than 3 s to come.
+  same goes for a timer that runs before the page has loaded, when what it asks for comes later
+  than 3 s after that.
+- **A page with a worker is read when its time is over.** The browser does not tell the driver when
+  a worker is done, so such a page has the 3 s of one that does not go quiet, or 2 s from the timer
+  that started the worker when that is later. Name a `render_wait` for a page whose worker takes
+  longer to bring its text.
 - **A page is followed five times when it sends its frame on, and not when it asks for an address
   that was loaded twice.** One that goes on loading itself again is read as it stands after the
   second load; one that asks for the third before the second has been parsed to its end, or keeps
   going elsewhere, is `redirect_refused`. The two numbers cannot be set.
 - **A page that goes from one document it made up to the next is not bounded by those numbers.**
-  Such a document (`blob:`) asks no site for anything and comes with no request the driver could
-  count. The fetch ends as `timeout` when its time is over: 78 s, with no wait named.
+  Such a document (a `blob:` address, or one the page's own service worker answers) comes with no
+  request that is held, and only those are counted. What the worker asks the site for is not
+  counted either. The fetch ends as `timeout` when its time is over: 78 s, with no wait named. A
+  page that ends on one its service worker answered is read, and `final_url` is the address the
+  worker answered for. One that loads itself again in this way as its wait ends can be left while
+  it is read. That fetch is `render_failed` and can be repeated.
 - **A page that says "please wait" and loads itself again from a timer can be read as that.** The
   driver loads a quiet page a second time only when it has a reason to
   ([contract.md](contract.md#answer)), and one reason is that the page's cookies have changed. A
@@ -90,7 +98,10 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   where it had taken 1.0 s without the notice.
 - A page that never goes quiet (a poller, a live feed) is read when the wait runs out: 3 s, or
   2 s after the work of its timers was last seen when that is later, and 10 s at most, unless
-  `render_wait` says otherwise.
+  `render_wait` says otherwise. For a page that writes itself over in the first 3 s this counts
+  from the load event that follows.
+- A page whose scripts are still busy when the wait for a `wait_selector` ends is given up to 40 s
+  more to say whether the element is there.
 - A `fetch` whose body the page does not read keeps a page from going quiet, because the browser
   reports no end for such a request. A page that reports a visit that way two seconds in took
   4.5 s where it had taken 1.0 s.
