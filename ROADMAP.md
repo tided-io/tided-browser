@@ -14,7 +14,7 @@ for the keeper, through a guard the driver holds.
   contract. Text with structure, a package with the rendered HTML, links, outline and the JSON
   the page loaded. Every connection through the driver's proxy, to approved hosts and public
   addresses only. The site's status reported as it was given. A supervisor that leaves no
-  browser behind. Checked on macOS with Chrome by a 32-case real-browser gate and a keeper gate.
+  browser behind. Checked on macOS with Chrome by a 40-case real-browser gate and a keeper gate.
 - **M1 a second platform and a second engine:** the M0 gates on Linux; a bench that reads one
   page set through each candidate engine and records pages read correctly, time and memory; use
   of an engine that is already running, with the guard still in force; an upstream proxy.
