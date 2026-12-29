@@ -40,8 +40,15 @@ const DEFAULT_MAX_BYTES: usize = 8 << 20;
 const MAX_RENDER_WAIT_MS: u64 = 60_000;
 /// The longest wait after the load event when the request names none.
 const DEFAULT_SETTLE_MS: u64 = 3_000;
-/// The time a fetch has before its wait is added. The keeper ends a driver at 90 s plus that
-/// wait, so the driver's own answer comes first.
+/// The longest wait after the load event when the request names none and a timer the page set
+/// is still to run, or a request that began as one ran has no answer yet. The last timer the
+/// driver counts runs within 8 s of the load event: it is set in the first 3 s and its delay is
+/// 5 s at most. What it starts has 2 s more.
+const DEFAULT_DEFERRED_MS: u64 = 10_000;
+/// The time a fetch has before the wait the request names is added. The keeper ends a driver at
+/// 90 s plus that wait, so the driver's own answer comes first. A request that names no wait is
+/// ended by the keeper at 90 s whatever the page does, so the wait for timers adds nothing
+/// here: 30 s to load and 10 s of wait leave the reader its time inside this limit.
 const BASE_TIME: Duration = Duration::from_secs(75);
 const MAX_REQUEST: u64 = 4 << 20;
 
@@ -115,6 +122,15 @@ struct Trace {
     settled: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     selector: &'static str,
+    /// Milliseconds from the load event to the end of the wait.
+    waited_ms: u128,
+    /// `done` or `unfinished`: what became of the work the page had put off with a timer, when
+    /// it had set a timer that the driver counts.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    deferred: &'static str,
+    /// Milliseconds from the load event to the last moment that work was seen going on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred_ms: Option<u128>,
     /// `script` or `fallback`: what read the text.
     #[serde(skip_serializing_if = "str::is_empty")]
     reader: &'static str,
@@ -267,6 +283,18 @@ fn failure(failed: Failure, proxy: &Proxy, requested: &str) -> Response {
     }
 }
 
+/// The two limits of the wait after the load event, in milliseconds: for a page that does not go
+/// quiet, and for a page that has put work off with a timer. A wait the request names is both:
+/// it is the one limit the caller asked for.
+fn waits(render_wait_ms: i64) -> (u64, u64) {
+    if render_wait_ms > 0 {
+        let named = (render_wait_ms as u64).min(MAX_RENDER_WAIT_MS);
+        (named, named)
+    } else {
+        (DEFAULT_SETTLE_MS, DEFAULT_DEFERRED_MS)
+    }
+}
+
 fn run(req: &Request) -> Response {
     let started = Instant::now();
     let shape = req.shape.trim();
@@ -312,11 +340,7 @@ fn run(req: &Request) -> Response {
     } else {
         DEFAULT_MAX_BYTES
     };
-    let settle_ms = if req.render_wait_ms > 0 {
-        (req.render_wait_ms as u64).min(MAX_RENDER_WAIT_MS)
-    } else {
-        DEFAULT_SETTLE_MS
-    };
+    let (settle_ms, deferred_ms) = waits(req.render_wait_ms);
     let wait_selector = match req.wait_selector.trim() {
         "" => std::env::var("TIDED_WAIT_SELECTOR")
             .unwrap_or_default()
@@ -365,6 +389,7 @@ fn run(req: &Request) -> Response {
     let opts = session::Options {
         url: parsed.as_str().to_string(),
         settle: Duration::from_millis(settle_ms),
+        deferred: Duration::from_millis(deferred_ms),
         max_chars: max_bytes,
         want_html: package || req.keep_raw || matches!(shape, "raw" | "json"),
         want_outline: package,
@@ -384,6 +409,9 @@ fn run(req: &Request) -> Response {
         browser: page.product.clone(),
         settled: page.settled,
         selector: page.selector,
+        waited_ms: page.waited.as_millis(),
+        deferred: page.deferred,
+        deferred_ms: (!page.deferred.is_empty()).then_some(page.deferred_for.as_millis()),
         reader: page.reader,
         requests: page.requests,
         skipped: page.skipped,
@@ -669,6 +697,49 @@ mod tests {
         assert_eq!(
             (crash.outcome.as_str(), crash.reason.as_str()),
             (RETRYABLE, "render_failed")
+        );
+    }
+
+    #[test]
+    fn a_wait_the_request_names_is_the_one_limit_of_the_wait() {
+        // With none named: 3 s for a page that does not go quiet, 10 s for one that has put
+        // work off with a timer.
+        assert_eq!(waits(0), (3_000, 10_000));
+        assert_eq!(waits(8_000), (8_000, 8_000));
+        assert_eq!(waits(600), (600, 600));
+        assert_eq!(waits(600_000), (60_000, 60_000));
+    }
+
+    #[test]
+    fn the_trace_says_how_the_wait_ended_and_what_it_waited_for() {
+        let line = |trace: &Trace| -> serde_json::Value {
+            serde_json::from_str(&serde_json::to_string(trace).unwrap()).unwrap()
+        };
+        let quiet = line(&Trace {
+            settled: "quiet",
+            waited_ms: 512,
+            ..Trace::default()
+        });
+        assert_eq!(
+            (quiet["settled"].as_str(), quiet["waited_ms"].as_u64()),
+            (Some("quiet"), Some(512))
+        );
+        // A page with no timer that counts says nothing of one.
+        assert!(
+            quiet.get("deferred").is_none()
+                && quiet.get("deferred_ms").is_none()
+                && quiet.get("selector").is_none()
+        );
+        let waited = line(&Trace {
+            settled: "quiet",
+            waited_ms: 4790,
+            deferred: "done",
+            deferred_ms: Some(4255),
+            ..Trace::default()
+        });
+        assert_eq!(
+            (waited["deferred"].as_str(), waited["deferred_ms"].as_u64()),
+            (Some("done"), Some(4255))
         );
     }
 }

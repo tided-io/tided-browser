@@ -14,8 +14,22 @@ const QUIET: Duration = Duration::from_millis(500);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one protocol command may take to be answered.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often a selector that is waited for is looked for.
+/// How often a selector that is waited for is looked for, and the page's timers looked at.
 const PROBE_EVERY: Duration = Duration::from_millis(100);
+/// How long a look at the page's timers may take to be answered. A page whose scripts keep it
+/// busy for longer is taken to be as it was at the last look.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(1);
+/// A timer of the page is counted when its delay is at least `TIMER_FLOOR`, the quiet period: a
+/// shorter one runs inside the quiet period that follows whatever set it.
+const TIMER_FLOOR: Duration = QUIET;
+/// A timer with a longer delay is not counted, nor one down a chain of timers whose delays add
+/// up to more.
+const TIMER_CAP: Duration = Duration::from_secs(5);
+/// How far down a chain of timers that set timers the count goes.
+const TIMER_DEPTH: u32 = 2;
+/// How long a page that does not go quiet is waited for after its last counted timer ran and
+/// the requests that began as it ran were answered.
+const TIMER_GRACE: Duration = Duration::from_secs(2);
 /// How many JSON responses of a page are kept, and how large each may be.
 pub const MAX_DATA: usize = 16;
 pub const MAX_DATA_BYTES: usize = 256 << 10;
@@ -27,6 +41,10 @@ pub struct Options {
     pub url: String,
     /// The longest wait after the load event for the page to go quiet.
     pub settle: Duration,
+    /// The longest wait after the load event while a timer the page set is still to run, or a
+    /// request that began as one ran has no answer yet: never less than `settle`, and equal to
+    /// it when the caller named the wait.
+    pub deferred: Duration,
     /// The most UTF-16 units of text, and of HTML when it is wanted, to bring back.
     pub max_chars: usize,
     pub want_html: bool,
@@ -61,6 +79,14 @@ pub struct Page {
     pub settled: &'static str,
     /// What became of the selector that was waited for: empty, `found` or `missing`.
     pub selector: &'static str,
+    /// How long the wait after the load event was.
+    pub waited: Duration,
+    /// What became of the work the page had put off with a timer: empty when it had no timer
+    /// that counts, `done` when all of them ran and the requests that began as they ran were
+    /// answered, `unfinished` when the wait ended first.
+    pub deferred: &'static str,
+    /// From the load event to the last moment that work was seen going on.
+    pub deferred_for: Duration,
     /// What read the text: `script`, the driver's own reader, or `fallback`, the engine's layout
     /// text, which the driver falls back to when its reader fails on a page.
     pub reader: &'static str,
@@ -123,7 +149,8 @@ struct Seen {
 struct Net {
     /// The page's top frame.
     frame: String,
-    in_flight: HashSet<String>,
+    /// The requests that have begun and not ended, with when each began.
+    in_flight: HashMap<String, Instant>,
     finished: HashSet<String>,
     responses: HashMap<String, Seen>,
     json: Vec<String>,
@@ -149,12 +176,76 @@ struct Net {
     refused: Vec<String>,
 }
 
+/// What the driver knows of the timers the page has set, from its looks at the count that
+/// `timers.js` keeps in the page, and of the requests that began as one of them ran.
+#[derive(Default)]
+struct Timers {
+    /// When the last look at this document was answered. The first answer gives the number of
+    /// timers that had run before the driver began to look.
+    looked_at: Option<Instant>,
+    /// Whether a counted timer was still to run at the last look.
+    pending: bool,
+    /// How many counted timers had run at the last look.
+    fired: u64,
+    /// The requests that began as a counted timer ran and have no answer yet. The driver takes
+    /// them for what the timer's callback asked for; the time they began is all it has to go by.
+    owed: HashSet<String>,
+    /// Until when a request that begins is taken for one of those.
+    owed_until: Option<Instant>,
+    /// When a look last found that a counted timer had run since the look before, or one of
+    /// those requests was last answered.
+    done_at: Option<Instant>,
+    /// When a counted timer was last seen still to run or just run, or one of those requests
+    /// was last answered.
+    seen_at: Option<Instant>,
+    /// Whether the count has been closed to timers that no counted timer's callback set.
+    closed: bool,
+    /// Whether an earlier document of this fetch held the wait open with its timers. The timers
+    /// of the documents after it are not counted.
+    spent: bool,
+}
+
+impl Timers {
+    /// Whether a counted timer is still to run, or a request that began as one ran has no
+    /// answer yet.
+    fn unfinished(&self) -> bool {
+        self.pending || !self.owed.is_empty()
+    }
+
+    /// Whether the wait has gone on for a counted timer: past the moment the page first went
+    /// quiet, or past the time a page has to do so.
+    fn held(&self) -> bool {
+        self.closed && self.seen_at.is_some()
+    }
+
+    /// A request was answered, or ended without an answer. When it began as a counted timer ran,
+    /// that is when the timer's work was last seen. The answer is what is waited for and not
+    /// the end of the request: the engine reports no end for a request whose body the page does
+    /// not read, and the body of one it does read has the grace that follows.
+    fn request_answered(&mut self, id: &str, now: Instant) {
+        if self.owed.remove(id) {
+            self.done_at = Some(now);
+            self.seen_at = Some(now);
+        }
+    }
+}
+
+/// How the wait after the load event went.
+struct Wait {
+    settled: &'static str,
+    selector: &'static str,
+    waited: Duration,
+    deferred: &'static str,
+    deferred_for: Duration,
+}
+
 struct Run<'a> {
     cdp: &'a mut Cdp,
     session: String,
     policy: Policy,
     approve: &'a dyn Fn(&str),
     net: Net,
+    timers: Timers,
     deadline: Instant,
 }
 
@@ -272,7 +363,11 @@ impl Run<'_> {
                 {
                     self.net.document_requests.insert(id.clone());
                 }
-                self.net.in_flight.insert(id);
+                if self.timers.owed_until.is_some_and(|until| now < until) {
+                    self.timers.owed.insert(id.clone());
+                }
+                // A redirect sends the same request again: it began when it was first sent.
+                self.net.in_flight.entry(id).or_insert(now);
                 self.net.last = Some(now);
             }
             "Network.responseReceived" => {
@@ -295,6 +390,7 @@ impl Run<'_> {
                 let retry_after = header(&response["headers"], "retry-after")
                     .and_then(|v| v.trim().parse::<u32>().ok())
                     .unwrap_or(0);
+                self.timers.request_answered(&id, now);
                 self.net.responses.insert(
                     id,
                     Seen {
@@ -309,6 +405,7 @@ impl Run<'_> {
             "Network.loadingFinished" => {
                 let id = text(&params["requestId"]);
                 self.net.in_flight.remove(&id);
+                self.timers.request_answered(&id, now);
                 self.net.finished.insert(id);
                 self.net.last = Some(now);
             }
@@ -321,6 +418,7 @@ impl Run<'_> {
                         .map(str::to_string);
                 }
                 self.net.in_flight.remove(id);
+                self.timers.request_answered(id, now);
                 self.net.last = Some(now);
             }
             "Page.frameNavigated" => {
@@ -330,11 +428,18 @@ impl Run<'_> {
                 {
                     let loader = text(&frame["loaderId"]);
                     if self.net.committed.as_deref() != Some(loader.as_str()) {
-                        // Another document took the frame: the wait starts again for it.
+                        // Another document took the frame: the wait starts again for it, and its
+                        // timers are its own. A fetch waits for the timers of one document at
+                        // most: a page that moves on from a timer would be waited for again on
+                        // every document it moves to.
                         if self.net.committed.is_some() {
                             self.net.loaded = None;
                             self.net.dom_ready = false;
                             self.net.nav_started = now;
+                            self.timers = Timers {
+                                spent: self.timers.spent || self.timers.held(),
+                                ..Timers::default()
+                            };
                         }
                         self.net.committed = Some(loader);
                     }
@@ -382,8 +487,19 @@ impl Run<'_> {
 
     /// Sends a command to `session` and reads until its answer, handling events on the way.
     fn call_on(&mut self, session: &str, method: &str, params: Value) -> Result<Value, String> {
+        self.call_within(session, method, params, CALL_TIMEOUT)
+    }
+
+    /// The same, with the time the answer may take.
+    fn call_within(
+        &mut self,
+        session: &str,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, String> {
         let id = self.cdp.send(method, params, session)?;
-        let until = self.deadline.min(Instant::now() + CALL_TIMEOUT);
+        let until = self.deadline.min(Instant::now() + limit);
         loop {
             match self.cdp.next(until)? {
                 None => return Err(format!("{method}: the browser did not answer")),
@@ -446,14 +562,109 @@ impl Run<'_> {
         .unwrap_or(false)
     }
 
-    /// Waits for the page to load, for the selector when one is waited for, and for quiet.
+    /// Whether the document the frame shows is one a server answered for without refusing: the
+    /// only kind that is read.
+    fn readable(&self) -> bool {
+        self.net
+            .committed
+            .as_ref()
+            .and_then(|id| self.net.responses.get(id))
+            .is_some_and(|seen| seen.status < 400)
+    }
+
+    /// Asks the page how many of its counted timers are still to run and how many have run.
+    /// With `close`, the count is closed from here on to timers that no counted timer's
+    /// callback set. A look that is not answered leaves what was known.
+    fn look(&mut self, close: bool) {
+        self.timers.closed |= close;
+        // The count is asked for only where a page will be read. A document that answered 403
+        // is that answer, whatever its scripts would do a few seconds on, and the engine's own
+        // page for an address that did not load is no page at all.
+        if self.timers.spent || !self.readable() {
+            return;
+        }
+        let expression = if self.timers.closed {
+            TIMERS_CLOSE
+        } else {
+            TIMERS_LOOK
+        };
+        let document = self.net.committed.clone();
+        let session = self.session.clone();
+        let Ok(answer) = self.call_within(
+            &session,
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+            LOOK_TIMEOUT,
+        ) else {
+            return;
+        };
+        // An answer that crossed the frame's move to another document is not the new one's.
+        if self.net.committed != document {
+            return;
+        }
+        let now = Instant::now();
+        let count = &answer["result"]["value"];
+        let pending = count[0].as_u64().unwrap_or(0) > 0;
+        let fired = count[1].as_u64().unwrap_or(0);
+        let before = self.timers.looked_at;
+        let ran = before.is_some() && fired > self.timers.fired;
+        if ran {
+            self.timers.done_at = Some(now);
+            // What its callback asked for is the timer's work as well: the requests that have
+            // begun since the look before and have no answer yet, and those that begin in the
+            // quiet period from here.
+            let timers = &mut self.timers;
+            for (id, began) in &self.net.in_flight {
+                if before.is_some_and(|at| *began >= at) && !self.net.responses.contains_key(id) {
+                    timers.owed.insert(id.clone());
+                }
+            }
+            timers.owed_until = Some(now + QUIET);
+        }
+        if pending || ran {
+            self.timers.seen_at = Some(now);
+        }
+        self.timers.looked_at = Some(now);
+        self.timers.pending = pending;
+        self.timers.fired = fired;
+    }
+
+    /// How a wait that ends now went, for a page that loaded at `loaded`.
+    fn ended(&self, settled: &'static str, selector: &'static str, loaded: Instant) -> Wait {
+        let waited = Instant::now().saturating_duration_since(loaded);
+        let (deferred, deferred_for) = match self.timers.seen_at {
+            None => ("", Duration::ZERO),
+            // The wait ended on work that was still going on.
+            Some(_) if self.timers.unfinished() => ("unfinished", waited),
+            Some(seen) => ("done", seen.saturating_duration_since(loaded)),
+        };
+        Wait {
+            settled,
+            selector,
+            waited,
+            deferred,
+            deferred_for,
+        }
+    }
+
+    /// Waits for the page to load, then for the selector when one is waited for, for the timers
+    /// the page set while it started, and for quiet.
+    ///
+    /// A page is quiet when nothing is in flight, no network event came for `QUIET`, no counted
+    /// timer is still to run and none ran within `QUIET`. The wait ends then, or at `settle`
+    /// for a page that does not go quiet. While a counted timer is still to run, or a request
+    /// that began as one ran has no answer yet, the wait goes on past `settle`, to `deferred`
+    /// at most. Once that work is done, a page that still does not go quiet has `TIMER_GRACE`
+    /// more.
     fn settle(
         &mut self,
         settle: Duration,
+        deferred: Duration,
         selector: &str,
-    ) -> Result<(&'static str, &'static str), Failure> {
+    ) -> Result<Wait, Failure> {
+        let deferred = deferred.max(settle);
         let mut found = selector.is_empty();
-        let mut next_probe = Instant::now();
+        let mut next_look = Instant::now();
         let named = |found: bool| {
             if selector.is_empty() {
                 ""
@@ -470,27 +681,58 @@ impl Run<'_> {
             }
             match self.net.loaded {
                 Some(at) => {
-                    let waited = now.duration_since(at);
-                    if waited >= settle {
-                        return Ok(("settle_time", named(found)));
-                    }
-                    if !found {
-                        if now >= next_probe {
+                    if now >= next_look {
+                        if !found {
                             found = self.selector_is_there(selector);
-                            next_probe = Instant::now() + PROBE_EVERY;
-                            continue;
                         }
+                        self.look(false);
+                        next_look = Instant::now() + PROBE_EVERY;
+                        // The look took time, and the frame may have moved on meanwhile.
+                        continue;
+                    }
+                    let waited = now.duration_since(at);
+                    let quiet = self.net.in_flight.is_empty()
+                        && self.net.last.is_none_or(|t| now.duration_since(t) >= QUIET)
+                        && waited >= QUIET.min(settle);
+                    // The page has gone quiet for the first time, or has had the time a page
+                    // has to do so. The timers it set until now are its start; one set later is
+                    // counted only when a counted timer's callback set it, so a page that keeps
+                    // setting timers is not waited for without end.
+                    if !self.timers.closed && (quiet || waited >= settle) {
+                        self.look(true);
+                        next_look = Instant::now() + PROBE_EVERY;
+                        continue;
+                    }
+                    let ceiling = if self.timers.unfinished() {
+                        deferred
                     } else {
-                        let quiet = self.net.in_flight.is_empty()
-                            && self.net.last.is_none_or(|t| now.duration_since(t) >= QUIET);
-                        if quiet && waited >= QUIET.min(settle) {
-                            return Ok(("quiet", named(found)));
+                        match self.timers.done_at {
+                            Some(done) => settle
+                                .max(done.saturating_duration_since(at) + TIMER_GRACE)
+                                .min(deferred),
+                            None => settle,
                         }
+                    };
+                    if waited >= ceiling {
+                        return Ok(self.ended("settle_time", named(found), at));
+                    }
+                    let ran_lately = self
+                        .timers
+                        .done_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < QUIET);
+                    if found && quiet && !self.timers.pending && !ran_lately {
+                        return Ok(self.ended("quiet", named(found), at));
                     }
                 }
                 None if now.duration_since(self.net.nav_started) >= LOAD_TIMEOUT => {
                     if self.net.dom_ready {
-                        return Ok(("load_timeout", named(found)));
+                        return Ok(Wait {
+                            settled: "load_timeout",
+                            selector: named(found),
+                            waited: Duration::ZERO,
+                            deferred: "",
+                            deferred_for: Duration::ZERO,
+                        });
                     }
                     return Err(Failure::Timeout(format!(
                         "the page did not load in {} s",
@@ -512,6 +754,25 @@ impl Run<'_> {
     }
 }
 
+/// The script that counts the page's one-shot timers. It runs in the page's own world before any
+/// script of the page, since that is where the page sets its timers, and it is in plain sight
+/// there: the count is at `window.tidedTimers`.
+const TIMERS: &str = include_str!("timers.js");
+
+/// The count as the page keeps it: timers still to run, timers that have run.
+const TIMERS_LOOK: &str =
+    "(() => { const t = window.tidedTimers; return t ? [t.pending, t.fired] : null; })()";
+/// The same, closing the count to timers that no counted timer's callback set.
+const TIMERS_CLOSE: &str = "(() => { const t = window.tidedTimers; if (!t) return null; t.open = false; return [t.pending, t.fired]; })()";
+
+/// The timer count with its bounds filled in.
+fn timers_script() -> String {
+    TIMERS
+        .replace("__FLOOR__", &TIMER_FLOOR.as_millis().to_string())
+        .replace("__CAP__", &TIMER_CAP.as_millis().to_string())
+        .replace("__DEPTH__", &TIMER_DEPTH.to_string())
+}
+
 /// The script that reads the page. It runs in a world of its own, where the page's scripts
 /// cannot have replaced the functions it uses, and returns one JSON string.
 const EXTRACT: &str = include_str!("extract.js");
@@ -531,7 +792,7 @@ pub fn read(
 ) -> Result<(), Failure> {
     let net = Net {
         frame: String::new(),
-        in_flight: HashSet::new(),
+        in_flight: HashMap::new(),
         finished: HashSet::new(),
         responses: HashMap::new(),
         json: Vec::new(),
@@ -557,6 +818,7 @@ pub fn read(
         policy: opts.policy,
         approve: opts.approve.as_ref(),
         net,
+        timers: Timers::default(),
         deadline,
     };
     let read = collect(&mut run, opts, page);
@@ -607,6 +869,12 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
         .to_string();
 
     run.call("Page.enable", json!({}))?;
+    // The page's one-shot timers are counted from before its first script runs. An engine that
+    // does not take the script leaves the wait as it is without the count.
+    let _ = run.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": timers_script() }),
+    );
     let tree = run.call("Page.getFrameTree", json!({}))?;
     run.net.frame = tree["frameTree"]["frame"]["id"]
         .as_str()
@@ -652,9 +920,12 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
     if run.net.committed.is_none() {
         run.net.committed = nav["loaderId"].as_str().map(str::to_string);
     }
-    let (settled, selector) = run.settle(opts.settle, &opts.wait_selector)?;
-    page.settled = settled;
-    page.selector = selector;
+    let wait = run.settle(opts.settle, opts.deferred, &opts.wait_selector)?;
+    page.settled = wait.settled;
+    page.selector = wait.selector;
+    page.waited = wait.waited;
+    page.deferred = wait.deferred;
+    page.deferred_for = wait.deferred_for;
 
     // The answer of the document the frame shows decides before anything is read from it. A
     // document with no answer from a server is the engine's own page for an address it could not
@@ -704,7 +975,6 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
             refused: true,
         });
     }
-
     let script = EXTRACT
         .replace("__MAX__", &opts.max_chars.to_string())
         .replace("__HTML__", if opts.want_html { "true" } else { "false" });
@@ -898,6 +1168,15 @@ pub mod tests {
         json!({ "method": method, "params": params, "sessionId": S })
     }
 
+    /// A one-shot timer a scripted page set while it loaded, of the kind the driver counts.
+    #[derive(Clone)]
+    pub struct Timer {
+        /// How many milliseconds after the navigation it runs. `u64::MAX` is never.
+        pub at: u64,
+        /// The events the browser sends when it runs: the requests its callback makes.
+        pub events: Vec<Value>,
+    }
+
     /// What a scripted browser serves for the address it is sent to.
     #[derive(Clone)]
     pub struct Served {
@@ -908,6 +1187,17 @@ pub mod tests {
         pub extra: Vec<Value>,
         /// The text the page shows.
         pub text: &'static str,
+        /// The timers the page set while it loaded.
+        pub timers: Vec<Timer>,
+        /// Events the browser sends that many milliseconds after the navigation, as when a
+        /// request that has been in flight ends.
+        pub after: Vec<(u64, Vec<Value>)>,
+        /// The text the page shows once all its timers have run and all those events were sent,
+        /// when they change it.
+        pub text_late: Option<&'static str>,
+        /// From how many milliseconds after the navigation a selector that is waited for
+        /// matches. `u64::MAX` is never.
+        pub selector_at: u64,
     }
 
     impl Default for Served {
@@ -918,16 +1208,41 @@ pub mod tests {
                 headers: json!({}),
                 extra: vec![],
                 text: "# Heading\nBody text.",
+                timers: vec![],
+                after: vec![],
+                text_late: None,
+                selector_at: 0,
             }
         }
+    }
+
+    fn expression(command: &Value) -> &str {
+        command["params"]["expression"].as_str().unwrap_or("")
+    }
+
+    /// Whether a command is one of the driver's looks at the page's timer count.
+    pub fn is_look(command: &Value) -> bool {
+        command["method"] == "Runtime.evaluate" && expression(command).contains("tidedTimers")
+    }
+
+    /// Whether a command asks the page for what it shows: neither a look at the timer count nor
+    /// a look for a selector.
+    pub fn is_reading(command: &Value) -> bool {
+        command["method"] == "Runtime.evaluate"
+            && !is_look(command)
+            && !expression(command).starts_with("!!document.querySelector")
     }
 
     /// A browser that serves one document as described.
     pub fn browser(served: Served) -> impl FnMut(&Value) -> Vec<Value> {
         let mut extra = Some(served.extra.clone());
+        let mut navigated: Option<Instant> = None;
+        let mut ran = vec![false; served.timers.len()];
+        let mut sent = vec![false; served.after.len()];
         move |command: &Value| {
             let id = command["id"].as_u64().unwrap();
             let reply = |result: Value| json!({ "id": id, "result": result });
+            let since = navigated.map_or(0, |at| at.elapsed().as_millis() as u64);
             match command["method"].as_str().unwrap() {
                 "Browser.getVersion" => vec![reply(json!({ "product": "Scripted/1.0" }))],
                 "Target.createBrowserContext" => vec![reply(json!({ "browserContextId": "ctx" }))],
@@ -937,6 +1252,7 @@ pub mod tests {
                     json!({ "frameTree": { "frame": { "id": "frame", "loaderId": "L0", "url": "about:blank" } } }),
                 )],
                 "Page.navigate" => {
+                    navigated = Some(Instant::now());
                     let url = command["params"]["url"].as_str().unwrap().to_string();
                     let mut out = vec![
                         event(
@@ -966,26 +1282,44 @@ pub mod tests {
                 }
                 "Page.createIsolatedWorld" => vec![reply(json!({ "executionContextId": 7 }))],
                 "Runtime.evaluate"
-                    if command["params"]["expression"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("!!document.querySelector") =>
+                    if expression(command).starts_with("!!document.querySelector") =>
                 {
                     vec![reply(
-                        json!({ "result": { "type": "boolean", "value": true } }),
+                        json!({ "result": { "type": "boolean", "value": since >= served.selector_at } }),
                     )]
+                }
+                // A look at the timer count. What a timer that has run since the last look did
+                // comes before the answer, as it does from a browser.
+                "Runtime.evaluate" if is_look(command) => {
+                    let mut out = Vec::new();
+                    for ((at, events), sent) in served.after.iter().zip(sent.iter_mut()) {
+                        if !*sent && *at <= since {
+                            *sent = true;
+                            out.extend(events.clone());
+                        }
+                    }
+                    for (timer, ran) in served.timers.iter().zip(ran.iter_mut()) {
+                        if !*ran && timer.at <= since {
+                            *ran = true;
+                            out.extend(timer.events.clone());
+                        }
+                    }
+                    let fired = ran.iter().filter(|ran| **ran).count();
+                    out.push(reply(json!({ "result": { "type": "object", "value": [ran.len() - fired, fired] } })));
+                    out
                 }
                 "Runtime.evaluate" => {
                     assert_eq!(
                         command["params"]["contextId"], 7,
                         "the page is read in a world of its own"
                     );
-                    let wants_html = command["params"]["expression"]
-                        .as_str()
-                        .unwrap()
-                        .contains("const WANT_HTML = true");
+                    let wants_html = expression(command).contains("const WANT_HTML = true");
+                    let text = match served.text_late {
+                        Some(late) if ran.iter().chain(sent.iter()).all(|done| *done) => late,
+                        _ => served.text,
+                    };
                     let mut value = json!({
-                        "url": "http://example.org/final", "title": "A title", "text": served.text, "truncated": false,
+                        "url": "http://example.org/final", "title": "A title", "text": text, "truncated": false,
                         "links": [["Next", "http://example.org/next"], ["About us", "http://example.org/about"]], "html_bytes": 46
                     });
                     if wants_html {
@@ -1024,6 +1358,145 @@ pub mod tests {
         }
     }
 
+    /// A scripted page that sends its frame on.
+    struct Moving {
+        /// Where the n-th document sends the frame, counted from 1.
+        next: fn(usize) -> Option<String>,
+        /// How many milliseconds after it loaded it does so: from a timer the driver counts, or
+        /// as it loads when this is 0.
+        after: fn(usize) -> u64,
+        /// Whether the n-th document has the element a selector asks for.
+        has_element: fn(usize) -> bool,
+    }
+
+    /// The n-th request for a document of the top frame, as the browser reports and holds it.
+    fn document_request(n: usize, url: &str) -> [Value; 2] {
+        [
+            event(
+                "Network.requestWillBeSent",
+                json!({ "requestId": format!("L{n}"), "frameId": "frame", "request": { "url": url }, "type": "Document" }),
+            ),
+            event(
+                "Fetch.requestPaused",
+                json!({ "requestId": format!("f-{n}"), "frameId": "frame", "request": { "url": url }, "resourceType": "Document" }),
+            ),
+        ]
+    }
+
+    /// A browser that shows a document for each of those requests that the driver lets through,
+    /// and keeps the one it has for each that the driver gives up. The text of the n-th document
+    /// is "Document n.".
+    fn moving(page: Moving) -> impl FnMut(&Value) -> Vec<Value> {
+        let mut other = browser(Served::default());
+        let mut asked: Vec<String> = Vec::new();
+        let mut shown = 0;
+        let mut navigation = None;
+        // When the document that is shown loaded, while its timer is still to run.
+        let mut loaded: Option<Instant> = None;
+        move |command: &Value| {
+            let id = command["id"].as_u64().unwrap();
+            let reply = |result: Value| json!({ "id": id, "result": result });
+            let held = command["params"]["requestId"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("f-"))
+                .and_then(|n| n.parse::<usize>().ok());
+            let mut goes_to = None;
+            let mut out = match (command["method"].as_str().unwrap(), held) {
+                ("Page.navigate", _) => {
+                    navigation = Some(id);
+                    goes_to = command["params"]["url"].as_str().map(str::to_string);
+                    vec![]
+                }
+                ("Fetch.continueRequest", Some(n)) => {
+                    let url = &asked[n - 1];
+                    shown += 1;
+                    if (page.after)(shown) == 0 {
+                        goes_to = (page.next)(shown);
+                    } else {
+                        loaded = (page.next)(shown).map(|_| Instant::now());
+                    }
+                    let mut out = vec![
+                        reply(json!({})),
+                        event(
+                            "Network.responseReceived",
+                            json!({ "requestId": format!("L{n}"), "frameId": "frame", "type": "Document",
+                                    "response": { "url": url, "status": 200, "mimeType": "text/html", "headers": {} } }),
+                        ),
+                        event(
+                            "Page.frameNavigated",
+                            json!({ "frame": { "id": "frame", "loaderId": format!("L{n}"), "url": url } }),
+                        ),
+                    ];
+                    out.extend(navigation.take().map(|id: u64| {
+                        json!({ "id": id, "result": { "frameId": "frame", "loaderId": "L1" } })
+                    }));
+                    out.extend([
+                        event(
+                            "Network.loadingFinished",
+                            json!({ "requestId": format!("L{n}") }),
+                        ),
+                        event("Page.domContentEventFired", json!({})),
+                        event("Page.loadEventFired", json!({})),
+                    ]);
+                    out
+                }
+                ("Fetch.failRequest", Some(n)) => vec![
+                    reply(json!({})),
+                    event(
+                        "Network.loadingFailed",
+                        json!({ "requestId": format!("L{n}"), "errorText": "net::ERR_ABORTED", "canceled": true }),
+                    ),
+                ],
+                ("Runtime.evaluate", _) if is_look(command) => {
+                    let due =
+                        |at: Instant| at.elapsed() >= Duration::from_millis((page.after)(shown));
+                    let count = match loaded {
+                        Some(at) if due(at) => {
+                            loaded = None;
+                            goes_to = (page.next)(shown);
+                            [0, 1]
+                        }
+                        Some(_) => [1, 0],
+                        None => [0, 0],
+                    };
+                    vec![reply(
+                        json!({ "result": { "type": "object", "value": count } }),
+                    )]
+                }
+                ("Runtime.evaluate", _) if is_reading(command) => {
+                    let value = json!({ "title": "", "text": format!("Document {shown}."), "truncated": false,
+                                        "links": [], "html_bytes": 11 });
+                    vec![reply(
+                        json!({ "result": { "type": "string", "value": value.to_string() } }),
+                    )]
+                }
+                ("Runtime.evaluate", _) => vec![reply(
+                    json!({ "result": { "type": "boolean", "value": (page.has_element)(shown) } }),
+                )],
+                _ => other(command),
+            };
+            if let Some(url) = goes_to {
+                asked.push(url);
+                out.extend(document_request(asked.len(), &asked[asked.len() - 1]));
+            }
+            out
+        }
+    }
+
+    /// The requests for a document that the driver let through, and those it gave up.
+    fn documents(sent: &[Value]) -> (usize, usize) {
+        let held = |method: &str| {
+            sent_with(sent, method)
+                .iter()
+                .filter(|c| {
+                    let id = c["params"]["requestId"].as_str().unwrap_or("");
+                    id.starts_with("f-") && c["params"]["errorReason"] != "BlockedByClient"
+                })
+                .count()
+        };
+        (held("Fetch.continueRequest"), held("Fetch.failRequest"))
+    }
+
     thread_local! {
         /// The hosts the page reader approved in the current test.
         pub static APPROVED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1034,6 +1507,7 @@ pub mod tests {
         Options {
             url: url.into(),
             settle: Duration::from_millis(600),
+            deferred: Duration::from_millis(1800),
             max_chars: 1 << 20,
             want_html: false,
             want_outline: false,
@@ -1056,6 +1530,11 @@ pub mod tests {
 
     fn sent_with<'a>(sent: &'a [Value], method: &str) -> Vec<&'a Value> {
         sent.iter().filter(|c| c["method"] == method).collect()
+    }
+
+    /// The commands that asked the page for what it shows.
+    fn readings(sent: &[Value]) -> Vec<&Value> {
+        sent.iter().filter(|c| is_reading(c)).collect()
     }
 
     pub fn json_request(id: &str, url: &str) -> Vec<Value> {
@@ -1237,6 +1716,41 @@ pub mod tests {
     }
 
     #[test]
+    fn a_page_that_refused_is_not_waited_for_whatever_timers_it_set() {
+        // The page answers 403 and has a timer still to run, as a page does that would send its
+        // frame on a few seconds later.
+        let served = Served {
+            status: 403,
+            timers: vec![Timer {
+                at: u64::MAX,
+                events: vec![],
+            }],
+            ..Served::default()
+        };
+        let (script, sent) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut page = Page::default();
+        let got = super::read(
+            &mut cdp,
+            &options("http://example.org/gate"),
+            deadline(),
+            &mut page,
+        );
+        assert!(
+            matches!(got, Err(Failure::Status { status: 403, .. })),
+            "{got:?}"
+        );
+        // The wait ended as it does for a page with no timer, and the count was never asked for.
+        assert_eq!(page.deferred, "");
+        assert!(
+            page.waited < Duration::from_millis(1500),
+            "{:?}",
+            page.waited
+        );
+        assert!(looks(&sent.lock().unwrap()).is_empty());
+    }
+
+    #[test]
     fn the_status_is_that_of_the_document_the_frame_ends_on() {
         // The first document loads, then its script sends the frame to a second one that answers 404.
         let extra = vec![
@@ -1412,11 +1926,351 @@ pub mod tests {
         let mut cdp = Cdp::new(Box::new(script));
         let started = Instant::now();
         let page = read(&mut cdp, &options("http://example.org/live"), deadline()).unwrap();
-        assert_eq!(page.settled, "settle_time");
+        assert_eq!((page.settled, page.deferred), ("settle_time", ""));
         assert!(
             started.elapsed() >= Duration::from_millis(600)
                 && started.elapsed() < Duration::from_secs(5)
         );
+        // The longer limit is for a timer that is still to run. This page has none.
+        assert!(
+            page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(1200),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    /// The driver's looks at the timer count, as the expressions it sent.
+    fn looks(sent: &[Value]) -> Vec<&str> {
+        sent.iter().filter(|c| is_look(c)).map(expression).collect()
+    }
+
+    #[test]
+    fn the_timer_count_is_put_in_the_page_before_the_page_is_asked_for() {
+        let (script, sent) = Script::new(browser(Served::default()));
+        let mut cdp = Cdp::new(Box::new(script));
+        read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        let sent = sent.lock().unwrap();
+        let at = |method: &str| sent.iter().position(|c| c["method"] == method);
+        let put = at("Page.addScriptToEvaluateOnNewDocument").expect("no timer count was put in");
+        assert!(put < at("Page.navigate").unwrap());
+        assert_eq!(sent[put]["sessionId"], S);
+        // It runs in the page's own world, where the page sets its timers, with its bounds
+        // filled in.
+        assert!(sent[put]["params"].get("worldName").is_none());
+        let source = sent[put]["params"]["source"].as_str().unwrap();
+        for part in [
+            "const FLOOR = 500;",
+            "const CAP = 5000;",
+            "const DEPTH = 2;",
+            "window.tidedTimers = state;",
+        ] {
+            assert!(source.contains(part), "{part} is not in the script");
+        }
+        assert!(!source.contains("__"), "a bound was left out");
+    }
+
+    #[test]
+    fn a_body_that_a_timer_brings_is_waited_for_past_the_time_a_page_has_to_go_quiet() {
+        // The page sets a timer as it loads. 900 ms later the timer asks for the body.
+        let served = Served {
+            timers: vec![Timer {
+                at: 900,
+                events: json_request("X2", "http://example.org/api/body"),
+            }],
+            text_late: Some("# Heading\nBody text.\nLate body."),
+            ..Served::default()
+        };
+        let (script, sent) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(5);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.settled, page.deferred, page.text.as_str()),
+            ("quiet", "done", "# Heading\nBody text.\nLate body.")
+        );
+        // Past the 600 ms this page has to go quiet, by a quiet period after the timer ran.
+        assert!(
+            page.waited >= Duration::from_millis(1350) && page.waited < Duration::from_secs(3),
+            "{:?}",
+            page.waited
+        );
+        assert!(
+            page.deferred_for >= Duration::from_millis(850) && page.deferred_for < page.waited,
+            "{:?}",
+            page.deferred_for
+        );
+        // The count was closed to new timers once the page had first gone quiet, and not before.
+        let sent = sent.lock().unwrap();
+        let looks = looks(&sent);
+        let closing = looks.iter().position(|l| l.contains("t.open = false"));
+        assert!(
+            closing.is_some_and(
+                |at| at >= 1 && looks[at..].iter().all(|l| l.contains("t.open = false"))
+            ),
+            "{looks:?}"
+        );
+    }
+
+    #[test]
+    fn what_a_timer_started_has_a_quiet_period_of_its_own() {
+        // The timer runs 300 ms after the page loaded and the network says nothing of it: its
+        // callback changed the page, or is about to ask for something.
+        let served = Served {
+            timers: vec![Timer {
+                at: 300,
+                events: vec![],
+            }],
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(5);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("quiet", "done"));
+        // Not at the 500 ms a page with no timer is read at: a quiet period after the timer.
+        assert!(
+            page.waited >= Duration::from_millis(780) && page.waited < Duration::from_secs(3),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    #[test]
+    fn a_timer_that_ran_before_the_page_had_loaded_is_not_waited_for() {
+        // The first look finds one timer that has run already and none still to run: what the
+        // page did while it loaded is behind it, as it is for a page with no timer.
+        let served = Served {
+            timers: vec![Timer {
+                at: 0,
+                events: vec![],
+            }],
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(5);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("quiet", ""));
+        assert!(
+            page.waited < Duration::from_millis(900),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    #[test]
+    fn a_timer_that_is_still_to_run_holds_the_wait_to_its_own_limit() {
+        let served = Served {
+            timers: vec![Timer {
+                at: u64::MAX,
+                events: vec![],
+            }],
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served.clone()));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "unfinished"));
+        assert!(
+            page.waited >= Duration::from_millis(1800) && page.waited < Duration::from_millis(3300),
+            "{:?}",
+            page.waited
+        );
+        assert!(
+            page.deferred_for >= Duration::from_millis(1500),
+            "{:?}",
+            page.deferred_for
+        );
+
+        // A wait the caller named is the one limit, with a timer still to run or without.
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = opts.settle;
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "unfinished"));
+        assert!(
+            page.waited >= Duration::from_millis(600) && page.waited < Duration::from_millis(1200),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    /// A request the page makes from a timer, and its answer, which a test sends later.
+    fn asked_from_a_timer(id: &str) -> (Vec<Value>, Vec<Value>) {
+        let mut events = json_request(id, "http://example.org/api/body");
+        let answer = events.split_off(1);
+        (events, answer)
+    }
+
+    #[test]
+    fn a_request_that_began_as_a_timer_ran_is_waited_for_until_it_is_answered() {
+        // The timer runs 300 ms after the page loaded and asks for the body, which takes 2.5 s
+        // to come: longer than the grace that follows a timer.
+        let (asked, answer) = asked_from_a_timer("X2");
+        let served = Served {
+            timers: vec![Timer {
+                at: 300,
+                events: asked,
+            }],
+            after: vec![(2800, answer)],
+            text_late: Some("# Heading\nBody text.\nLate body."),
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(8);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.settled, page.deferred, page.text.as_str()),
+            ("quiet", "done", "# Heading\nBody text.\nLate body.")
+        );
+        assert!(
+            page.waited >= Duration::from_millis(3250) && page.waited < Duration::from_secs(6),
+            "{:?}",
+            page.waited
+        );
+        // The work was last seen when the answer came.
+        assert!(
+            page.deferred_for >= Duration::from_millis(2750) && page.deferred_for < page.waited,
+            "{:?}",
+            page.deferred_for
+        );
+    }
+
+    #[test]
+    fn a_request_that_began_as_a_timer_ran_and_is_not_answered_holds_the_wait_to_its_own_limit() {
+        let (asked, _) = asked_from_a_timer("X2");
+        let served = Served {
+            timers: vec![Timer {
+                at: 300,
+                events: asked,
+            }],
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "unfinished"));
+        // The 1.8 s this run has for work a timer put off, and not the 600 ms a page has to go
+        // quiet. The work was still going on when the wait ended.
+        assert!(
+            page.waited >= Duration::from_millis(1800) && page.waited < Duration::from_millis(3300),
+            "{:?}",
+            page.waited
+        );
+        assert_eq!(page.deferred_for, page.waited);
+    }
+
+    #[test]
+    fn a_request_that_was_answered_and_does_not_end_has_the_grace_and_no_more() {
+        // The timer's request is answered at once and never ends, as the engine reports a
+        // request whose body the page does not read.
+        let (mut asked, mut answer) = asked_from_a_timer("X2");
+        answer.truncate(1);
+        asked.extend(answer);
+        let served = Served {
+            timers: vec![Timer {
+                at: 300,
+                events: asked,
+            }],
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(10);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "done"));
+        assert!(
+            page.waited >= TIMER_GRACE && page.waited < TIMER_GRACE + Duration::from_millis(1500),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    #[test]
+    fn a_page_that_does_not_go_quiet_has_a_grace_after_its_timer_ran_and_no_more() {
+        // A request that stays open from before the timer, which is therefore not the timer's
+        // work, and a timer that runs 200 ms after the page loaded.
+        let served = Served {
+            extra: vec![event(
+                "Network.requestWillBeSent",
+                json!({ "requestId": "poll", "request": { "url": "http://example.org/poll" }, "type": "Fetch" }),
+            )],
+            timers: vec![Timer {
+                at: 200,
+                events: vec![],
+            }],
+            ..Served::default()
+        };
+        let (script, _) = Script::new(browser(served));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/live");
+        opts.deferred = Duration::from_secs(10);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.settled, page.deferred), ("settle_time", "done"));
+        // Past its 600 ms by the grace that follows the timer, and far short of the 10 s.
+        assert!(
+            page.waited >= TIMER_GRACE && page.waited < TIMER_GRACE + Duration::from_millis(1500),
+            "{:?}",
+            page.waited
+        );
+    }
+
+    #[test]
+    fn the_timers_of_one_document_are_waited_for_in_a_fetch() {
+        // Every document sends the frame on from a timer. The first is waited for; the second is
+        // read when it is quiet, before its timer runs.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |n| Some(format!("http://example.org/{n}")),
+            after: |_| 700,
+            has_element: |_| true,
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/start");
+        opts.deferred = Duration::from_secs(8);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.text.as_str(), page.settled, page.deferred),
+            ("Document 2.", "quiet", "")
+        );
+        assert_eq!(documents(&sent.lock().unwrap()), (2, 0));
+
+        // A document that does not hold the wait leaves it to the next: the first sends the
+        // frame on as it loads, and the second from a timer, to a third.
+        let (script, sent) = Script::new(moving(Moving {
+            next: |n| (n < 3).then(|| format!("http://example.org/{n}")),
+            after: |n| if n == 1 { 0 } else { 700 },
+            has_element: |_| true,
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(page.text, "Document 3.");
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 0));
+    }
+
+    #[test]
+    fn a_page_that_does_not_answer_a_look_is_read_as_it_would_be_without_the_count() {
+        let mut inner = browser(Served::default());
+        let (script, _) = Script::new(move |command: &Value| {
+            // The page's scripts keep it busy: no look at its timers is answered.
+            if is_look(command) {
+                return vec![];
+            }
+            inner(command)
+        });
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/busy"), deadline()).unwrap();
+        assert_eq!(
+            (page.deferred, page.text.as_str()),
+            ("", "# Heading\nBody text.")
+        );
+        assert!(page.waited < Duration::from_secs(4), "{:?}", page.waited);
     }
 
     #[test]
@@ -1435,6 +2289,48 @@ pub mod tests {
         assert_eq!(
             probe,
             "!!document.querySelector(\"main > article[data-id=\\\"7\\\"]\")"
+        );
+    }
+
+    #[test]
+    fn a_selector_that_appears_late_is_found() {
+        // The element is there 300 ms after the page loaded.
+        let (script, _) = Script::new(browser(Served {
+            selector_at: 300,
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let mut opts = options("http://example.org/app");
+        opts.wait_selector = "#late".into();
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!((page.selector, page.settled), ("found", "quiet"));
+        assert!(
+            page.waited >= Duration::from_millis(300),
+            "{:?}",
+            page.waited
+        );
+
+        // An element that a timer of the page brings is found past the time a page has to go
+        // quiet: the wait for it lasts as long as the wait for the timer.
+        let (script, _) = Script::new(browser(Served {
+            selector_at: 950,
+            timers: vec![Timer {
+                at: 900,
+                events: vec![],
+            }],
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        opts.deferred = Duration::from_secs(5);
+        let page = read(&mut cdp, &opts, deadline()).unwrap();
+        assert_eq!(
+            (page.selector, page.settled, page.deferred),
+            ("found", "quiet", "done")
+        );
+        assert!(
+            page.waited >= Duration::from_millis(900),
+            "{:?}",
+            page.waited
         );
     }
 
@@ -1484,7 +2380,7 @@ pub mod tests {
             other => panic!("the engine's own page was read as the page: {other:?}"),
         }
         assert!(
-            sent_with(&sent.lock().unwrap(), "Runtime.evaluate").is_empty(),
+            readings(&sent.lock().unwrap()).is_empty(),
             "nothing is read from a document no server answered"
         );
 
@@ -1615,7 +2511,7 @@ pub mod tests {
         let page = read(&mut cdp, &opts, deadline()).unwrap();
         assert_eq!((page.reader, page.html.is_none()), ("fallback", true));
         let sent = sent.lock().unwrap();
-        let asked: Vec<&str> = sent_with(&sent, "Runtime.evaluate")
+        let asked: Vec<&str> = readings(&sent)
             .iter()
             .map(|c| c["params"]["expression"].as_str().unwrap())
             .collect();
