@@ -6,13 +6,13 @@ the structure and the data of that page. It is for people who run
 [TIDED](https://github.com/tided-io/tided) and need pages a plain HTTP request does not answer,
 and for people who review how TIDED reaches the web.
 
-Design state: version 0.4, 2026-12-27. Version 0.3 followed the independent review recorded in
-§3; version 0.4 changes the wait after a page has loaded and what a selector that never appears
-answers (§3, F11 to F13; §5.5). Sections 4
-and 5 describe the code at M0 and are checked by the gates in §9. Every measurement was taken on the machine named in §9. Statements about
-engines other than Chrome are proposals until the bench of M1 has run, and are marked as such.
-Claims are labelled verified (with the command), reported (with the source) or inferred (with the
-basis).
+Design state: version 0.4, 2026-12-28. Version 0.3 followed the independent review recorded in
+§3; version 0.4 changes the wait after a page has loaded, what a selector that never appears
+answers, and how far a page that sends its frame on is followed (§3, F11 to F15; §5.5). Sections
+4 and 5 describe the code at M0 and are checked by the gates in §9. Every measurement was taken
+on the machine named in §9. Statements about engines other than Chrome are proposals until the
+bench of M1 has run, and are marked as such. Claims are labelled verified (with the command),
+reported (with the source) or inferred (with the basis).
 
 ## 1. Context
 
@@ -125,14 +125,16 @@ not written the code and was given none of the author's conclusions.
 The review also corrected F2, which in version 0.2 said the engine does not exit when its pipe
 closes.
 
-Findings from reading pages that put their content off (verified on the machine in §9,
-2026-12-27; §9 has the commands).
+Findings from reading pages that put their content off, and pages that send their frame on
+(verified on the machine in §9, 2026-12-27 and 2026-12-28; §9 has the commands).
 
 | # | Assumption | What was measured | Revision |
 |---|---|---|---|
 | F11 | A page whose network has been quiet for 500 ms has shown what it has. | A page shows a heading and sets a timer for 4.2 s, and the timer's callback asks for the body. The driver answered after 1.02 s at the median with the heading alone, and the site was never asked for the body (5 runs). Naming a wait of 8 s changed nothing (1.00 s, 2 runs): the wait is a limit, and the quiet network ended it after 0.5 s. | The driver counts the one-shot timers a page sets while it starts, and a page with one still to run is not quiet (§5.5). Gate case "a page that loads its body from a timer is read with the body, with no wait named". |
 | F12 | A request ends when its answer has arrived. | The engine reports no end for a `fetch` whose body the page does not read. A page that makes one such request never went quiet and was read when the wait ran out, 3.03 s after it loaded. The same page was quiet after 0.54 s when it read the body, after 0.55 s when the answer was empty, and after 0.53 s when it asked with `XMLHttpRequest` (one run each, the `waited_ms` of the trace). | A request that a timer started is waited for until it is answered, not until it ends (§5.5). The rule for quiet is as it was: a page with such a request is read when the wait runs out. |
 | F13 | A selector that was not found is a note for the trace. | With `wait_selector: "#never"` the driver answered the page as read after 3.5 s, with `missing` in a trace the keeper does not read, and keeper `v0.1.0-rc.2` reported the fetch as `fetched` with `done` as the next step (a one-shot fetch of a loopback page). The caller had said what makes the page ready, and was handed a page that was not. | A selector that is still missing when the wait ends is a failure, `timeout`; one the engine does not take is `invalid_request` (§5.1, §5.5). Gate case "a selector that never appears is a timeout, never a page"; the keeper gate checks what the keeper reports. |
+| F14 | A page that sends its frame on comes to an end. | A page that loads itself again 0.05 s after it was loaded was asked for 1,315 times and never read: the fetch ended as `timeout` after 78 s. One that goes to a new address each time was asked for 14,836 times in as long. Waiting for a page's timers (F11) added a third kind: a page that loads itself again after 1.5 s was asked for once before, and twice with the wait. | The driver follows five moves of a page in one fetch, and none to an address the fetch has asked for twice. It waits for the timers of one document, and loads a page that was held for its timers only again when it has a reason (§5.5). The three pages are now asked for 2, 6 and 1 times. Gate cases "a page that goes on loading itself again is asked for twice at most, and read" and "a page that keeps sending its frame on is a failure, never content". |
+| F15 | A page that has gone quiet stays where it is while it is read. | A page that loads itself again 0.53 to 0.59 s after its load event was read in 9 of 14 fetches. The other 5 failed as `render_failed`: the frame had gone to another document while the first was read. | Once the wait is over the driver follows no move, so the frame keeps the document that is read (§5.5). The same page was then read in 14 of 14 fetches. |
 
 ## 4. Architecture
 
@@ -206,6 +208,7 @@ The answer is success (files, `final_url`, `content_type`, `raw_bytes`, `status`
 | No browser on the machine | `failed_config` | `no_browser` |
 | The page is larger than `max_bytes` in a shape that cannot be cut | `failed_config` | `too_large` |
 | The page sent the frame to an address that is not read | `failed_permanent` | `redirect_refused` |
+| The page sent the frame on more often than the driver follows | `failed_permanent` | `redirect_refused` |
 | The address serves something that is not text | `failed_permanent` | `content_type_mismatch` |
 | The certificate or the TLS handshake failed | `failed_permanent` | `tls_failure` |
 | The name has no address | `failed_retryable` | `dns_failure` |
@@ -299,7 +302,9 @@ that wait, so the driver's typed `timeout` answer comes first. (Verified with ke
 wait named, and after 98.3 s with a wait of 8 s.) The longer limit a page's timers can bring
 (§5.5) adds nothing to the deadline. A request that names no wait has the keeper's 90 s whatever
 the page does, so there is no room to add, and none is needed: 30 s to load and 10 s of wait
-leave the reading its time inside the 78 s.
+leave the reading its time inside the 78 s. A page that sends its frame on has the 10 s for one
+of its documents; a line of documents that are slow to load can still come to more than the 78 s,
+and ends as `timeout`.
 
 ### 5.5 Session
 
@@ -315,6 +320,25 @@ Every request pauses at `Fetch.requestPaused` and is judged:
 - `data:`, `blob:` and `about:` never leave the browser and continue.
 - Anything else, and any address the guard refuses: failed as unreachable. When the refused
   request is the top frame's document, the fetch ends as `redirect_refused`.
+
+**A page that sends its frame on.** By script or by a refresh, a page can go to another address,
+and it is read where it ends. Every such move is a request for a document of the top frame, and
+is held like any other request. The driver follows five of them in one fetch, as many as the
+keeper follows redirects, and none to an address the fetch has asked for twice. The second
+request is for the page that sets a cookie and loads itself again; a third would be one of many
+(F14). The hops of a redirect are judged by the guard and are not counted: the engine bounds
+them itself.
+
+A move that is not followed is failed as given up, and the engine then leaves the frame on the
+document it shows. What that means depends on where the page wanted to go:
+
+- To the address the frame shows. The page only loads itself again, so it is read as it stands.
+- To another address. The page is not at its end, and what its last document shows ("please
+  wait") is not the page that was asked for. The fetch ends as `redirect_refused`, as a chain of
+  redirects does that is too long.
+
+Once the wait is over no move is followed, so the frame keeps the document that is read (F15).
+The trace names each move that was not followed.
 
 After the load event the driver waits for the page to be done, and reads it then. A page is
 quiet when no request is in flight, no network event has come for 500 ms, no timer the driver
@@ -384,8 +408,24 @@ When the frame goes to another document the wait starts again for it, and a sele
 for anew. A page that sends its frame on from a timer is therefore followed like one that does
 so at once. The timers of the next document are counted as well, unless a document before it
 held the wait with its own: a fetch waits for the timers of one document, and reads the one
-after it when it is quiet. A page that loads itself again every two seconds would otherwise be
-waited for as often as it does.
+after it when it is quiet. A page that goes to a new address every two seconds would otherwise
+be waited for as often as it does (F14).
+
+**A page that refreshes itself.** The timer that is waited for may do no more than load the page
+again, as on a board that shows the latest state. Such a page had gone quiet before its timer
+ran, or had had the time a page has to do so, and but for the timer it would have been read. So
+it is read as it stands, and the site is not asked for it a second time, unless there is a
+reason to:
+
+- the element the caller waits for is not in it;
+- it shows no text; or
+- its cookies are not what they were before its first script ran. That is how a page that says
+  "please wait" tells the server that it may go on.
+
+The page itself is asked for the last two. The engine keeps a question to a page that is on its
+way to another document until it has arrived there (seen with Chrome 159), so the page's own
+request is given up first. When there is a reason the driver then loads the page again, and that
+load counts against the bounds above like one the page made.
 
 How the wait went is in the trace: how it ended (`quiet`, `settle_time`, `load_timeout`), how
 long it was, whether the selector was found, and what became of the work the page had put off
@@ -486,6 +526,8 @@ this repository follows it and its keeper gate (§9) shows the two still agree.
 | An engine update changes behaviour the driver rests on. | Inferred: which requests are held, how a page settles and the three proxy flags are the engine's behaviour (§3). | Both gates run against the installed browser; the trace records the version. | A gate run per browser release. |
 | A site that sends an incomplete certificate chain fails. | Inferred, not run: the engine fetches the missing certificate from a host no request of the page named, which the proxy refuses. | The failure is typed (`tls_failure`). | A real case, and whether to approve such fetches. |
 | A page's timers make a read slower and bring nothing. | Verified on loopback pages (§9): a page with a clock that sets a timer every second, and a page that reports a visit two seconds in, are read seconds later than they were. | The bounds of §5.5. A `render_wait_ms` is one limit for both kinds of wait. The trace says what was waited for. | How often pages on the web set such timers, and what a read costs at the median over a page set: the bench of M1. |
+| A page needs more moves than the driver follows, or a third load of one address. | Inferred: five moves are what the keeper follows, and a page that sets a cookie needs two loads. | The answer is typed (`redirect_refused`) or the page as it stands, and the trace names the move that was not followed. | How many moves pages on the web make: the bench of M1. |
+| A page reached from a timer brings its own content from a timer. | By design: a fetch waits for the timers of one document (§5.5). Seen on a loopback page: the second document was read without its late text. | A `wait_selector` is waited for on whichever document the frame shows. | The same bench. |
 | A page reads or changes the count the driver keeps in it. | By design: the count is in plain sight at `window.tidedTimers`. | The driver reads two numbers from it and nothing else. A page that writes to it gains a wait of 10 s at most, which it could have by setting a timer. | None. |
 | A page behaves differently with its timers wrapped. | Inferred: the wrappers are not the engine's own functions and a page can tell. The gate case "the count of a page's timers holds to its bounds, and a counted timer runs as it would" shows ids, arguments, `this`, handlers given as text and clearing unchanged. | Nothing is disguised: a page that refuses a client with wrapped timers gives its answer to this one. | A page that checks its timer functions; none seen. |
 | A page sends the frame to another program's scheme (`mailto:`, an application's own). | Inferred: headless Chrome starts no other program. Not tested, because a test could start one. | A request the driver holds with a scheme other than `http` and `https` is failed (§5.5). Whether such a navigation is held at all is not verified. | A test in a container. |
@@ -521,6 +563,7 @@ Settled:
 - One fetch is one browser and one profile, ended by a supervisor.
 - The timers a page sets are counted in plain sight and within fixed bounds: the count and the
   functions that keep it are the page's to read.
+- A page's moves are followed within fixed bounds: five in a fetch, and no address a third time.
 - No feature works around a refusal by a site.
 
 Open, with the phase that settles each:
