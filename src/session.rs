@@ -680,21 +680,43 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Whether an element matches the selector now. An error says that the engine threw: on an
-    /// empty page it does not take the selector, on any other a script of the page's may be why.
+    /// The world the page is read in: its document as it is, and nothing of what its scripts have
+    /// made of the functions the engine gave them.
+    fn world(&mut self, limit: Duration) -> Option<i64> {
+        let session = self.session.clone();
+        let params = json!({ "frameId": self.net.frame, "worldName": "tided" });
+        self.call_within(&session, "Page.createIsolatedWorld", params, limit)
+            .ok()
+            .and_then(|world| world["executionContextId"].as_i64())
+    }
+
+    /// Puts a question of the wait to the page, in the page's own world when none is named. A
+    /// page on its way to another document is asked nothing: the engine would keep the question,
+    /// and the next document would answer it.
+    fn ask(&mut self, expression: &str, world: Option<i64>) -> Option<Value> {
+        if self.net.moving.is_some() {
+            return None;
+        }
+        let mut params = json!({ "expression": expression, "returnByValue": true });
+        if let Some(id) = world {
+            params["contextId"] = json!(id);
+        }
+        let session = self.session.clone();
+        self.call_within(&session, "Runtime.evaluate", params, LOOK_TIMEOUT)
+            .ok()
+    }
+
+    /// Whether an element matches the selector now. An error says that the engine does not take
+    /// the selector.
     fn selector_is_there(&mut self, selector: &str) -> Result<bool, Failure> {
-        // `document.querySelector` is the page's own form where a form has that name.
+        // `document.querySelector` is the page's own form where a form has that name, in every
+        // world.
         let expression = format!(
             "!!Document.prototype.querySelector.call(document, {})",
             Value::String(selector.to_string())
         );
-        let session = self.session.clone();
-        let Ok(answer) = self.call_within(
-            &session,
-            "Runtime.evaluate",
-            json!({ "expression": expression, "returnByValue": true }),
-            LOOK_TIMEOUT,
-        ) else {
+        let world = self.world(LOOK_TIMEOUT);
+        let Some(answer) = world.and_then(|world| self.ask(&expression, Some(world))) else {
             return Ok(false);
         };
         if answer.get("exceptionDetails").is_some() {
@@ -720,10 +742,6 @@ impl Run<'_> {
     /// With `close`, the count is closed from here on to timers that no counted timer's
     /// callback set. A look that is not answered leaves what was known.
     fn look(&mut self, close: bool) {
-        // The frame may have set out for another document while the selector was looked for.
-        if self.net.moving.is_some() {
-            return;
-        }
         self.timers.closed |= close;
         // The count is asked for only where a page will be read. A document that answered 403
         // is that answer, whatever its scripts would do a few seconds on, and the engine's own
@@ -740,13 +758,7 @@ impl Run<'_> {
         };
         let expression = TIMERS_LOOK.replace("__CLOSES__", &closes);
         let document = self.net.committed.clone();
-        let session = self.session.clone();
-        let Ok(answer) = self.call_within(
-            &session,
-            "Runtime.evaluate",
-            json!({ "expression": expression, "returnByValue": true }),
-            LOOK_TIMEOUT,
-        ) else {
+        let Some(answer) = self.ask(&expression, None) else {
             return;
         };
         // Another document has taken the frame meanwhile and answered in place of the one that
@@ -788,17 +800,14 @@ impl Run<'_> {
     /// or it has changed its cookies, by which a page tells the server that it may go on. A page
     /// that does not answer the question has given no reason.
     fn load_again(&mut self, url: &str, found: bool) -> Result<(), String> {
-        let session = self.session.clone();
+        // Its own request was given up, so the frame is not on its way.
+        self.net.moving = None;
         let reason = !found
             || self
-                .call_within(
-                    &session,
-                    "Runtime.evaluate",
-                    json!({ "expression": RELOAD_REASON, "returnByValue": true }),
-                    LOOK_TIMEOUT,
-                )
-                .is_ok_and(|answer| answer["result"]["value"].as_bool() == Some(true));
+                .ask(RELOAD_REASON, None)
+                .is_some_and(|answer| answer["result"]["value"].as_bool() == Some(true));
         if reason {
+            let session = self.session.clone();
             self.net.reloading = true;
             self.net.moving = Some((String::new(), Instant::now()));
             self.cdp.send("Page.reload", json!({}), &session)?;
@@ -887,8 +896,8 @@ impl Run<'_> {
                     // question that follows. It is not looked at past the last limit.
                     if now >= next_look && waited < deferred {
                         if !found {
-                            // The selector was tried on the empty page. An error here is of
-                            // this page's making, and is no word on the selector.
+                            // The selector was tried on the empty page: an error here is no
+                            // word on it.
                             let document = self.net.committed.clone();
                             if self.selector_is_there(selector).unwrap_or(false) {
                                 found_in = document;
@@ -1254,14 +1263,7 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
     let script = EXTRACT
         .replace("__MAX__", &opts.max_chars.to_string())
         .replace("__HTML__", if opts.want_html { "true" } else { "false" });
-    let frame = run.net.frame.clone();
-    let world = run
-        .call(
-            "Page.createIsolatedWorld",
-            json!({ "frameId": frame, "worldName": "tided" }),
-        )
-        .ok()
-        .and_then(|w| w["executionContextId"].as_i64());
+    let world = run.world(CALL_TIMEOUT);
     let fallback = FALLBACK.replace("__MAX__", &opts.max_chars.to_string());
     let mut read_out: Option<Value> = None;
     for (reader, expression) in [("script", script.as_str()), ("fallback", fallback.as_str())] {
@@ -1564,6 +1566,10 @@ pub mod tests {
                 }
                 "Page.createIsolatedWorld" => vec![reply(json!({ "executionContextId": 7 }))],
                 "Runtime.evaluate" if is_probe(command) => {
+                    assert_eq!(
+                        command["params"]["contextId"], 7,
+                        "a selector is looked for where the page is read"
+                    );
                     vec![reply(
                         json!({ "result": { "type": "boolean", "value": since >= served.selector_at } }),
                     )]
@@ -3100,7 +3106,7 @@ pub mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(sent_with(&sent.lock().unwrap(), "Page.navigate").is_empty());
 
-        // Once the page is there, an error is of the page's making: the selector was taken.
+        // Once the page is there, an error is no word on the selector: it was taken before.
         let mut inner = browser(Served::default());
         let mut navigated = false;
         let (script, _) = Script::new(move |command: &Value| {
