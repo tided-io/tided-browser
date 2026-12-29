@@ -604,11 +604,11 @@ is the time in milliseconds between the load event and the page's first try to l
 F17 was measured with a build from before that change (`/closemove.html?N`), F18 with "before"
 (`/forth.html`).
 
-Not run: Linux and Windows; Chromium, Edge and Brave; a case that reaches the deadline; a
-real-browser case for a name that resolves to a private address (unit tests cover it at the
-proxy); memory use of a fetch; an incomplete certificate chain; a frame sent to another
-program's scheme; the wait of §5.5 on pages of the web (every measurement of it is on a loopback
-page).
+Not run: Linux and Windows; Chromium, Edge and Brave; a case of the gates that reaches the
+deadline (the `blob:` page of §8 did, outside them); a real-browser case for a name that resolves
+to a private address (unit tests cover it at the proxy); memory use of a fetch; an incomplete
+certificate chain; a frame sent to another program's scheme; the wait of §5.5 on pages of the web
+(every measurement of it is on a loopback page).
 
 ## 10. Prerequisites and decisions
 
