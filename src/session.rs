@@ -1330,7 +1330,8 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
 
     /// The other side of the protocol, scripted: every command the driver sends is handed to
-    /// `react`, which returns the messages the browser would send back.
+    /// `react`, which returns the messages the browser would send back. A command that gets none
+    /// is one the browser leaves unanswered for as long as the driver waits.
     type React = Box<dyn FnMut(&Value) -> Vec<Value>>;
 
     pub struct Script {
@@ -1369,11 +1370,7 @@ pub mod tests {
             if let Some(message) = self.queue.pop_front() {
                 return Ok(Some(message));
             }
-            std::thread::sleep(
-                until
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20)),
-            );
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
             Ok(None)
         }
     }
@@ -2557,7 +2554,13 @@ pub mod tests {
             (page.deferred, page.text.as_str()),
             ("", "# Heading\nBody text.")
         );
-        assert!(page.waited < Duration::from_secs(4), "{:?}", page.waited);
+        // Two looks were given up after a second each: the first, and the one that closes the
+        // count. The time the page has to go quiet was over by then.
+        assert!(
+            page.waited >= Duration::from_millis(1900) && page.waited < Duration::from_secs(3),
+            "{:?}",
+            page.waited
+        );
     }
 
     #[test]
