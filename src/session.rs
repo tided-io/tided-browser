@@ -34,8 +34,8 @@ const TIMER_GRACE: Duration = Duration::from_secs(2);
 /// How many times a page may send its frame on: as often as the keeper follows a redirect for one
 /// fetch.
 const MAX_MOVES: usize = 5;
-/// A page may not send its frame to an address this fetch has asked for this many times. One that
-/// sets a cookie and loads itself again needs the second; one that asks for a third would go on.
+/// How many times a fetch loads one address. A page that sets a cookie and loads itself again
+/// needs the second load; one that asks for a third would go on.
 const MAX_LOADS: usize = 2;
 /// How many JSON responses of a page are kept, and how large each may be.
 pub const MAX_DATA: usize = 16;
