@@ -34,8 +34,8 @@ const TIMER_GRACE: Duration = Duration::from_secs(2);
 /// How many times a page may send its frame on: as often as the keeper follows a redirect for one
 /// fetch.
 const MAX_MOVES: usize = 5;
-/// How many times a fetch loads one address. A page that sets a cookie and loads itself again
-/// needs the second load; one that asks for a third would go on.
+/// How often an address is loaded before a page's move to it is not followed. A page that sets a
+/// cookie and loads itself again needs the second load; one that asks for a third would go on.
 const MAX_LOADS: usize = 2;
 /// How many JSON responses of a page are kept, and how large each may be.
 pub const MAX_DATA: usize = 16;
@@ -196,9 +196,12 @@ struct Net {
     /// Whether the document the frame shows is the answer to a form that was posted. It is not
     /// what a load of its address brings.
     posted: bool,
-    /// Every address a document of the top frame was asked for at, without those a redirect led
-    /// to or a form was posted to, and how often the page sent the frame on.
+    /// The addresses the top frame was sent to, by a move or by a redirect, without those a form
+    /// was posted to. A move that comes by an address twice, as one does that is redirected to
+    /// where it began, has it once: `since` says where the latest move begins in the list.
     asked: Vec<String>,
+    since: usize,
+    /// How often the page sent the frame on.
     moves: usize,
     /// Where the page wanted to go when it had sent its frame on too often.
     astray: Option<String>,
@@ -434,7 +437,10 @@ impl Run<'_> {
                 if document && !matches!(verdict, Verdict::Stay(_)) {
                     self.net.document_refused = matches!(verdict, Verdict::Refuse(_));
                     self.net.document_url.clone_from(&url);
-                    if !hop && !posts {
+                    if !hop {
+                        self.net.since = self.net.asked.len();
+                    }
+                    if !posts && !self.net.asked[self.net.since..].contains(&url) {
                         self.net.asked.push(url);
                     }
                     self.net.moves += usize::from(moves);
@@ -1113,6 +1119,7 @@ pub fn read(
         document_refused: false,
         posted: false,
         asked: Vec::new(),
+        since: 0,
         moves: 0,
         astray: None,
         again: None,
@@ -4099,7 +4106,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_next_hop_of_a_redirect_is_neither_a_move_nor_a_load() {
+    fn the_next_hop_of_a_redirect_is_no_move() {
         // The page's own move is answered with one redirect after another. The hops are judged
         // by the guard like every request, and are not counted as moves.
         let mut inner = browser(Served {
@@ -4127,29 +4134,79 @@ pub mod tests {
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
         assert!(page.refused.is_empty(), "{:?}", page.refused);
         assert_eq!(documents(&sent.lock().unwrap()), (10, 0));
+    }
 
-        // Nor is a hop a load of its address. The site sets a cookie and redirects to the same
-        // address, and the page then loads itself again to get through.
-        let mut inner = moving(Moving {
-            next: |n| (n == 1).then(|| "http://example.org/start".into()),
-            ..Moving::default()
-        });
-        let mut redirected = false;
-        let (script, sent) = Script::new(move |command: &Value| {
-            let first = command["params"]["requestId"] == "f-1";
-            if command["method"] == "Fetch.continueRequest" && first && !redirected {
-                redirected = true;
-                let [_, mut hop] = document_request(1, "http://example.org/start");
-                hop["params"]["redirectedRequestId"] = json!("f-1");
-                return vec![json!({ "id": command["id"], "result": {} }), hop];
+    #[test]
+    fn an_address_a_redirect_leads_to_counts_once_for_the_move() {
+        // The site answers the n-th request with a redirect to `to`.
+        let redirected = |n: usize, to: &'static str, page: Moving| {
+            let mut inner = moving(page);
+            let mut done = false;
+            move |command: &Value| {
+                let id = format!("f-{n}");
+                let asked = command["params"]["requestId"] == id;
+                if command["method"] == "Fetch.continueRequest" && asked && !done {
+                    done = true;
+                    let [_, mut hop] = document_request(n, to);
+                    hop["params"]["redirectedRequestId"] = json!(id);
+                    return vec![json!({ "id": command["id"], "result": {} }), hop];
+                }
+                inner(command)
             }
-            inner(command)
-        });
+        };
+
+        // It sets a cookie and redirects to the same address, and the page then loads itself
+        // again to get through. That is the second load of the address, and not the third.
+        let (script, sent) = Script::new(redirected(
+            1,
+            "http://example.org/start",
+            Moving {
+                next: |n| (n == 1).then(|| "http://example.org/start".into()),
+                ..Moving::default()
+            },
+        ));
         let mut cdp = Cdp::new(Box::new(script));
         let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
         assert_eq!(page.text, "Document 2.");
         assert!(page.refused.is_empty(), "{:?}", page.refused);
         assert_eq!(documents(&sent.lock().unwrap()), (3, 0));
+
+        // It redirects to the page proper, which goes on loading itself again. The redirect
+        // brought its first load.
+        let (script, sent) = Script::new(redirected(
+            1,
+            "http://example.org/page",
+            Moving {
+                next: |_| Some("http://example.org/page".into()),
+                address: |_| "http://example.org/page",
+                ..Moving::default()
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 2.");
+        assert_eq!(page.refused, ["http://example.org/page: not loaded again"]);
+        assert_eq!(documents(&sent.lock().unwrap()), (3, 1));
+
+        // It was loaded twice, and goes to an address that redirects back to it. Where the site
+        // sends a move is not the page's doing, and is followed.
+        let (script, sent) = Script::new(redirected(
+            3,
+            "http://example.org/start",
+            Moving {
+                next: |n| match n {
+                    1 => Some("http://example.org/start".into()),
+                    2 => Some("http://example.org/away".into()),
+                    _ => None,
+                },
+                ..Moving::default()
+            },
+        ));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "Document 3.");
+        assert!(page.refused.is_empty(), "{:?}", page.refused);
+        assert_eq!(documents(&sent.lock().unwrap()), (4, 0));
     }
 
     #[test]
