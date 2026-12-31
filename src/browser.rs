@@ -328,8 +328,8 @@ pub const USER_AGENT: &str = "TIDED/0.1 (+https://tided.io/bot)";
 /// The flags the browser is started with. One names the client: every request carries
 /// [`USER_AGENT`]. The others turn off the browser's own background traffic and first-run
 /// behaviour, leave images unloaded, have a page loaded again when it is gone back to, so that
-/// its request is held like any other, and send every connection, loopback included, through the
-/// guard proxy.
+/// its request is held like any other, let it open no windows, which the driver would not see, and
+/// send every connection, loopback included, through the guard proxy.
 pub fn flags(profile: &Path, proxy_port: u16) -> Vec<String> {
     let mut flags: Vec<String> = [
         "--headless=new",
@@ -352,6 +352,7 @@ pub fn flags(profile: &Path, proxy_port: u16) -> Vec<String> {
         "--use-mock-keychain",
         "--blink-settings=imagesEnabled=false",
         "--disable-back-forward-cache",
+        "--block-new-web-contents",
         "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,HttpsUpgrades",
         "--disable-quic",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -538,6 +539,13 @@ mod tests {
         for want in ["--password-store=basic", "--use-mock-keychain"] {
             assert!(flags.iter().any(|f| f == want), "missing {want}");
         }
+    }
+
+    #[test]
+    fn a_page_opens_no_windows() {
+        // Chrome blocks those nobody clicked for without it. Its headless shell does not.
+        let flags = flags(Path::new("/tmp/p"), 4123);
+        assert!(flags.iter().any(|f| f == "--block-new-web-contents"));
     }
 
     #[test]
