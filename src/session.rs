@@ -174,6 +174,29 @@ struct Asked {
     over: bool,
 }
 
+/// What a frame inside the page has asked for. Its text is not read, so a plain count of the
+/// requests that were let through holds it to the numbers of the top frame.
+#[derive(Default)]
+struct Inner {
+    documents: usize,
+    loads: HashMap<String, usize>,
+}
+
+impl Inner {
+    /// Whether the frame may ask for one more document, which is counted when it may. A redirect
+    /// and a form that is posted are held to the number of documents alone, and the form is no
+    /// load of its address.
+    fn follows(&mut self, url: &str, hop: bool, posts: bool) -> bool {
+        let loaded = self.loads.entry(url.to_string()).or_default();
+        if self.documents > MAX_MOVES || (!hop && !posts && *loaded >= MAX_LOADS) {
+            return false;
+        }
+        self.documents += 1;
+        *loaded += usize::from(!posts);
+        true
+    }
+}
+
 /// Who asked for a document that the top frame is on its way to.
 #[derive(Clone, Copy, PartialEq)]
 enum Asker {
@@ -250,6 +273,8 @@ struct Net {
     moving: Vec<Move>,
     /// Whether the wait is over: the frame stays where it is while the page is read.
     reading: bool,
+    /// The frames inside the page, by their id.
+    inner: HashMap<String, Inner>,
     nav_started: Instant,
     last: Option<Instant>,
     /// When the document's first load event came, and when the one did that the wait counts from.
@@ -440,8 +465,9 @@ impl Run<'_> {
                 let by = text(&params["networkId"]);
                 let url = text(&params["request"]["url"]);
                 let kind = params["resourceType"].as_str().unwrap_or("");
-                let document = kind == "Document"
-                    && params["frameId"].as_str() == Some(self.net.frame.as_str());
+                let frame = text(&params["frameId"]);
+                let document = kind == "Document" && frame == self.net.frame;
+                let inside = kind == "Document" && !document;
                 // The page gave this one up for its next, and the engine holds it only now. It is
                 // no move any more.
                 let over = document && self.net.document_requests.get(&by).is_some_and(|r| r.over);
@@ -455,6 +481,19 @@ impl Run<'_> {
                 let mut moving = self.net.moving.iter();
                 let asker = moving.find(|on| on.id == by).map(|on| on.asker);
                 let verdict = match judge(&url, kind, self.policy) {
+                    // A frame inside the page can load itself again as well, and the load event
+                    // of the page waits for it.
+                    Verdict::Go(_)
+                        if inside
+                            && !self
+                                .net
+                                .inner
+                                .entry(frame)
+                                .or_default()
+                                .follows(&url, hop, posts) =>
+                    {
+                        Verdict::Stay(Some(format!("{url}: not followed in a frame of the page")))
+                    }
                     _ if over => Verdict::Stay(None),
                     _ if later && self.net.reading => {
                         Verdict::Stay(Some(format!("{url}: not followed while the page was read")))
@@ -1263,6 +1302,7 @@ pub fn read(
         again: None,
         moving: Vec::new(),
         reading: false,
+        inner: HashMap::new(),
         nav_started: Instant::now(),
         last: None,
         first_loaded: None,
@@ -2182,6 +2222,59 @@ pub mod tests {
             ),
             event("Network.loadingFinished", json!({ "requestId": id })),
         ]
+    }
+
+    #[test]
+    fn a_frame_inside_the_page_is_held_to_the_numbers_of_the_page() {
+        let asks = |id: &str, frame: &str, path: &str, method: &str| {
+            let request = json!({ "url": format!("http://example.org/{path}"), "method": method });
+            event(
+                "Fetch.requestPaused",
+                json!({ "requestId": id, "frameId": frame, "request": request, "resourceType": "Document" }),
+            )
+        };
+        let mut hop = asks("f-hop", "a", "ad", "GET");
+        hop["params"]["redirectedRequestId"] = "f-post".into();
+        let mut extra = vec![
+            asks("f-a1", "a", "ad", "GET"),
+            asks("f-a2", "a", "ad", "GET"),
+            asks("f-a3", "a", "ad", "GET"),
+            // A form that is posted there and a redirect to it are no loads of the address.
+            asks("f-post", "a", "ad", "POST"),
+            hop,
+            // Another frame has a count of its own.
+            asks("f-b1", "b", "ad", "GET"),
+            // What a form was posted to can still be loaded.
+            asks("f-d1", "d", "ad", "POST"),
+            asks("f-d2", "d", "ad", "POST"),
+            asks("f-d3", "d", "ad", "GET"),
+        ];
+        extra.extend(
+            (1..=MAX_MOVES + 2).map(|n| asks(&format!("f-c{n}"), "c", &n.to_string(), "GET")),
+        );
+        let (script, sent) = Script::new(browser(Served {
+            extra,
+            ..Served::default()
+        }));
+        let mut cdp = Cdp::new(Box::new(script));
+        let page = read(&mut cdp, &options("http://example.org/start"), deadline()).unwrap();
+        assert_eq!(page.text, "# Heading\nBody text.");
+        assert_eq!(
+            page.refused,
+            [
+                "http://example.org/ad: not followed in a frame of the page",
+                "http://example.org/7: not followed in a frame of the page"
+            ]
+        );
+        let sent = sent.lock().unwrap();
+        let given_up: Vec<(&str, &str)> = sent_with(&sent, "Fetch.failRequest")
+            .iter()
+            .map(|c| {
+                let of = |key: &str| c["params"][key].as_str().unwrap();
+                (of("requestId"), of("errorReason"))
+            })
+            .collect();
+        assert_eq!(given_up, [("f-a3", "Aborted"), ("f-c7", "Aborted")]);
     }
 
     #[test]
@@ -4057,7 +4150,7 @@ pub mod tests {
         let frames = (2..=9).flat_map(|n| {
             let mut asked = document_request(n, "http://example.org/start").to_vec();
             for event in &mut asked {
-                event["params"]["frameId"] = json!("inner");
+                event["params"]["frameId"] = json!(format!("inner-{n}"));
             }
             asked.extend((n < 9).then(|| {
                 event(

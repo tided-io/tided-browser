@@ -346,6 +346,18 @@ def _():
     assert a.trace["waited_ms"] < 12500 and a.trace["requests"] <= n + 1, a.trace
 
 
+@case("a frame in the page that goes on loading itself again is loaded twice at most")
+def _():
+    before = hits()["paths"]
+    a, n = loads("/frames.html", {})
+    fetched(a)
+    eq((n, a.text()), (1, "Tide report.\n"), "the page")
+    after = hits()["paths"]
+    for path in ("/reloadearly.html", "/reload.html"):
+        eq(after.get(path, 0) - before.get(path, 0), 2, "requests for the frame at %s" % path)
+    assert a.trace["waited_ms"] < 2500, a.trace["waited_ms"]
+
+
 @case("a redirect to its own address and a form posted to it are no loads of a page")
 def _():
     a, n = loads("/zone.html", {})

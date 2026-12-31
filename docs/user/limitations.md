@@ -61,6 +61,9 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   that was loaded twice.** One that goes on loading itself again is read as it stands after the
   second load; one that asks for the third before the second has been parsed to its end, or keeps
   going elsewhere, is `redirect_refused`. The two numbers cannot be set.
+- **A frame in the page is held to the same numbers, unless it comes from another site.** The browser
+  gives such a frame a process of its own, and what it asks for after its first document is not
+  held. It goes on until the page is read.
 - **A page that goes from one document it made up to the next is not bounded by those numbers.**
   Such a document (a `blob:` address, or one the page's own service worker answers) comes with no
   request that is held, and only those are counted. What the worker asks the site for is not

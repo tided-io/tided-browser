@@ -503,6 +503,8 @@ PAGES = {
     "/form.html": ("text/html", "<!DOCTYPE html><title>Form</title><p>Before.</p><form method='post'></form><script>setTimeout(() => document.forms[0].submit(), 1500);</script>"),
     # Adds a frame once it has loaded, whose document is slow to come and goes on to another.
     "/framed.html": ("text/html", "<!DOCTYPE html><title>Framed</title><p>Tide report.</p><script>addEventListener('load', () => setTimeout(() => { const f = document.createElement('iframe'); f.src = '/slowmove.html'; document.body.append(f); }, 100));</script>"),
+    # Has two frames that load themselves again, one before it has loaded and one after.
+    "/frames.html": ("text/html", "<!DOCTYPE html><title>Frames</title><p>Tide report.</p><iframe src='/reloadearly.html'></iframe><iframe src='/reload.html'></iframe>"),
     # Goes to another page while the request for its icon is open.
     "/leaving.html": ("text/html", "<!DOCTYPE html><title>Leaving</title><link rel='icon' href='/slow.ico'><p>Before.</p><script>addEventListener('load', () => setTimeout(() => location.replace('/static.html'), 300));</script>"),
     # Starts a worker after as many milliseconds as the address says. The page has its text from
