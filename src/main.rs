@@ -463,6 +463,7 @@ fn run(req: &Request) -> Response {
                         files,
                         final_url: page.final_url,
                         content_type: "application/json".into(),
+                        title: page.title,
                         raw_bytes: page.html_bytes,
                         status: page.status,
                         ..Response::default()
@@ -476,6 +477,7 @@ fn run(req: &Request) -> Response {
                         files: snapshot.files,
                         final_url: page.final_url,
                         content_type: snapshot.content_type,
+                        title: page.title,
                         raw_bytes: page.html_bytes,
                         reader_truncated: snapshot.truncated,
                         status: page.status,

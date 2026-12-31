@@ -37,7 +37,7 @@ What `tided-driver-browser` does not do at M0, grouped by why. Each line is the 
   `unrequested`.
 - **PDF and other documents that are not text are not read.** The answer is
   `content_type_mismatch`; the keeper's readers handle those over plain HTTP.
-- **The document title is not in the text.** It is the first line of `outline.txt` in a package.
+- **The document title is not in the text.** It is in the answer's `title`.
 - **Closed shadow trees and frames are not read.** Text inside an `iframe` belongs to another
   document and is left out.
 - **A note on a short page can be left out.** On a page with neither `main` nor `article`, a script

@@ -112,6 +112,7 @@ wrappers. A timer runs when and as it would without them.
 | `files` | list | The content. Each has `path`, `content` (base64) and `mime_type`. Empty for a failure. |
 | `final_url` | string | The address of the document that was read, after redirects and moves by script: the address a server answered for. A change of the address bar without a new document (`pushState`, a fragment) is not in it. |
 | `content_type` | string | The type of `index`. |
+| `title` | string | What an HTML page calls itself (`document.title`), at most 300 characters. Left out when it has no title, and when the driver's own reader failed on the page (`fallback` in the trace). |
 | `raw_bytes` | number | The size of the rendered HTML, or of the document as served when it is not HTML. |
 | `status` | number | The HTTP status of the document that was read. |
 | `reader_truncated` | boolean | The text was cut: at `max_bytes`, or where the page is nested more than 1,000 elements deep. |
@@ -173,8 +174,8 @@ The text keeps the reading order of the page. Headings are `#` lines by level, l
 fenced block. A table row whose cells hold headings, lists or other blocks is laying the page
 out, and is read as those blocks. Left out, wherever they sit: scripts and styles, `nav` and
 `footer`, form fields, images and embedded media, frames, and anything hidden. The label of a button
-is read. Text in open shadow trees is included. The document title is not part of the text; a
-package has it at the top of `outline.txt`.
+is read. Text in open shadow trees is included. The document title is not part of the text; it is
+in the answer's `title`, and a package has it at the top of `outline.txt` as well.
 
 An `aside` in the main part of the page is read (a note, a footnote) and one beside it is left out
 (a sidebar). The main part is `main`, else an `article`. On a page with neither, an `aside` is left

@@ -1512,6 +1512,7 @@ fn collect(run: &mut Run, opts: &Options, page: &mut Page) -> Result<(), Failure
     if let Some(text) = source {
         let units: Vec<u16> = text.encode_utf16().collect();
         page.html_bytes = text.len();
+        page.title.clear();
         page.html = None;
         page.links.clear();
         page.text_truncated = units.len() > opts.max_chars;

@@ -261,7 +261,7 @@
   let html = root ? root.outerHTML : '';
   if (document.doctype) html = '<!DOCTYPE ' + document.doctype.name + '>\n' + html;
   const out = {
-    title: whole(document.title),
+    title: whole(clip(squeeze(document.title), 300)),
     text: body.text,
     truncated: body.truncated,
     links,

@@ -75,6 +75,9 @@ pub struct Response {
     pub final_url: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub content_type: String,
+    /// What the page calls itself. It is not in the text of the page.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
     #[serde(skip_serializing_if = "zero")]
     pub raw_bytes: usize,
     #[serde(skip_serializing_if = "zero")]
@@ -142,12 +145,13 @@ mod tests {
                 mime_type: "text/plain".into(),
             }],
             final_url: "https://example.org/a".into(),
+            title: "A title".into(),
             status: 200,
             ..Response::default()
         };
         assert_eq!(
             serde_json::to_string(&ok).unwrap(),
-            r#"{"files":[{"path":"index","content":"aGkg4pyTCg==","mime_type":"text/plain"}],"final_url":"https://example.org/a","status":200}"#
+            r#"{"files":[{"path":"index","content":"aGkg4pyTCg==","mime_type":"text/plain"}],"final_url":"https://example.org/a","title":"A title","status":200}"#
         );
         let failed = Response {
             status: 403,

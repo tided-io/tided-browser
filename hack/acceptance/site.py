@@ -402,7 +402,7 @@ HALVES = """<!DOCTYPE html>
 <html><head><title>Halves</title></head>
 <body><p id="p"></p><a id="a" href="/next.html"></a>
 <script>
-document.title = 'Halves \\ud83d';
+document.title = 'Halves \\ud83d\\n' + 'and more '.repeat(60);
 document.getElementById('p').textContent = 'before \\ud83d after';
 document.getElementById('a').textContent = 'Next \\ude00';
 alert('stop \\ud83d');

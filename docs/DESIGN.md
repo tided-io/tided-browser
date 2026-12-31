@@ -205,7 +205,8 @@ Refused with `failed_config` / `invalid_request`, because passing them over woul
 the caller gets: any other shape, the `screenshot` capture, any tool, any parser, a reader, a
 precheck, request headers of the caller's, a redirect host list, a negative wait.
 
-The answer is success (files, `final_url`, `content_type`, `raw_bytes`, `status`) or one failure:
+The answer is success (files, `final_url`, `content_type`, `title`, `raw_bytes`, `status`) or one
+failure:
 
 | What happened | `outcome` | `reason` |
 |---|---|---|

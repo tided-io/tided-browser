@@ -141,7 +141,7 @@ def _():
     fetched(a)
     eq(a.text(), STATIC_TEXT, "text")
     eq((a.get("content_type"), a.mimes["index"], list(a.files)), ("text/plain", "text/plain", ["index"]), "shape")
-    eq(a.get("final_url"), SITE + "/static.html", "final_url")
+    eq((a.get("final_url"), a.get("title")), (SITE + "/static.html", "Static page"), "final_url and title")
     assert a.get("raw_bytes", 0) > 0 and not a.get("reader_truncated")
     eq(a.trace["settled"], "quiet", "settled")
     assert a.trace["browser"], "the trace names no browser"
@@ -161,7 +161,7 @@ def _():
     a = run({"source": "/app.html", "capture": "package", "driver": "browser"})
     fetched(a)
     eq(sorted(a.files), ["data-01.json", "data.json", "index", "outline.txt", "raw.html", "text.txt"], "files")
-    eq(a.get("content_type"), "application/json", "content_type")
+    eq((a.get("content_type"), a.get("title")), ("application/json", "Harbour"), "content_type and title")
     m = json.loads(a.text())
     eq((m["schema"], m["capture"], m["representation"], m["driver"], m["http_status"]), ("tided.capture-package/v1", "package", "rendered_dom", "browser", 200), "manifest")
     eq([x["path"] for x in m["artifacts"]], sorted(p for p in a.files if p != "index"), "artifacts")
@@ -667,6 +667,8 @@ def _():
     fetched(a)
     eq(a.text("text.txt"), "before \ufffd after\nNext \ufffd\n", "text")
     eq(a.text("links.txt"), "%s/next.html\tNext \ufffd\n" % SITE, "links")
+    # The title of this page has a line break in it and no end: one line comes back, and 300 letters.
+    eq(a.get("title"), ("Halves \ufffd " + "and more " * 60)[:300], "title")
     eq(a.trace.get("reader"), "script", "reader")
     assert "outline.txt" in a.files and "before \ufffd after" in a.text("outline.txt"), "outline: %r" % a.files.get("outline.txt")
     assert time.time() - started < 30, "took %.1f s" % (time.time() - started)
@@ -744,6 +746,8 @@ def _():
     fetched(a)
     # The browser names the type by what it finds in the document.
     assert a.get("content_type", "").endswith("xml"), a.get("content_type")
+    # What a feed or a file calls itself is in it, and it is no page.
+    eq(a.get("title"), None, "title")
     eq(a.text(), '<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title></channel></rss>', "xml")
     failed(run({"source": "/paper.pdf"}), "failed_permanent", "content_type_mismatch")
     # Nothing in it can match a selector, which is no reason to say that the page was slow.
